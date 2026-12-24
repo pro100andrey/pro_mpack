@@ -56,10 +56,10 @@ issues, PRDs, tests, and code comments; avoid the listed synonyms.
   given length (`fixext1/2/4/8/16`, `ext8/16/32`). One format table, consulted by both
   ext write strategies.
 
-- **Reserve & backpatch** — the zero-allocation header-sizing pattern: reserve the max
-  header, write the payload, measure it, pick the smallest header, shift the payload
-  back, write the header in place. Used by `packExt` and (post-3.1) by single-pass
-  string encode.
+- **Reserve & backpatch** — the zero-allocation header-sizing pattern: reserve the most
+  likely header, write the payload, measure it, pick the smallest header, move the payload
+  if the guess was off, write the header in place. Used by extensions (`beginExt`/`endExt`,
+  guess: ext8) and by single-pass string encode (guess: one byte per UTF-16 unit).
 
 ## Two-tier public API
 

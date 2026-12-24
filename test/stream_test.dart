@@ -270,5 +270,132 @@ void main() {
         emitsInOrder([1, emitsError(isA<FormatException>()), emitsDone]),
       );
     });
+
+    test('an error ends the stream and cancels the source', () async {
+      for (final bad in [
+        [1, 0xc1, 2], // framing error
+        [1, 0xd4, 99, 0, 2], // unknown extension, thrown by the decoder
+      ]) {
+        var cancelled = false;
+        final source = StreamController<List<int>>(
+          onCancel: () => cancelled = true,
+        );
+        final events = <Object?>[];
+        final done = Completer<void>();
+        source.stream
+            .transform(mp.streamDecoder)
+            .listen(
+              events.add,
+              onError: (Object e) => events.add('error'),
+              onDone: done.complete,
+            );
+
+        source.add(bad);
+        await done.future;
+        expect(events, [1, 'error']);
+        expect(cancelled, isTrue);
+        await source.close();
+      }
+    });
+
+    test('forwards a source error and ends', () async {
+      final source = StreamController<List<int>>()
+        ..add([1])
+        ..addError(StateError('boom'));
+      await expectLater(
+        source.stream.transform(mp.streamDecoder),
+        emitsInOrder([1, emitsError(isStateError), emitsDone]),
+      );
+      await source.close();
+    });
+
+    test('stops decoding when the listener cancels inside a chunk', () async {
+      var decoded = 0;
+      final counting = MessagePack(
+        extensions: (mp) => mp.register<Point>(
+          extId: 10,
+          encoder: (p, pk) => pk.packInt(p.x),
+          decoder: (u, l) {
+            decoded++;
+            return Point(u.unpackInt()!, 0);
+          },
+        ),
+      );
+      final bytes = counting.packAll([
+        for (var i = 0; i < 100; i++) Point(i, 0),
+      ]);
+
+      final first = await Stream<List<int>>.value(
+        bytes,
+      ).transform(counting.streamDecoder).first;
+      expect(first, Point(0, 0));
+      expect(decoded, 1);
+    });
+
+    test('pauses and resumes the source', () async {
+      final log = <String>[];
+      final source = StreamController<List<int>>(
+        onPause: () => log.add('pause'),
+        onResume: () => log.add('resume'),
+      );
+      final events = <Object?>[];
+      final sub = source.stream.transform(mp.streamDecoder).listen(events.add);
+
+      source.add([1]);
+      await pumpEventQueue();
+      sub.pause();
+      source.add([2]);
+      await pumpEventQueue();
+      expect(events, [1]);
+
+      sub.resume();
+      await pumpEventQueue();
+      expect(events, [1, 2]);
+      expect(log, ['pause', 'resume']);
+      await sub.cancel();
+      await source.close();
+    });
+
+    test('accepts a source that delivers data inside listen', () async {
+      await expectLater(
+        _EagerStream([1, 2]).transform(mp.streamDecoder),
+        emitsInOrder([1, 2, emitsDone]),
+      );
+      await expectLater(
+        _EagerStream([1, 0xc1]).transform(mp.streamDecoder),
+        emitsInOrder([
+          1,
+          emitsError(isFormatException),
+          emitsDone,
+        ]),
+      );
+    });
+
+    test('can be cancelled before any data arrives', () async {
+      final source = StreamController<List<int>>();
+      final sub = source.stream.transform(mp.streamDecoder).listen((_) {});
+      await sub.cancel();
+      expect(source.hasListener, isFalse);
+      await source.close();
+    });
   });
+}
+
+/// Calls `onData` before `listen` has returned the subscription.
+class _EagerStream extends Stream<List<int>> {
+  _EagerStream(this._data);
+
+  final List<int> _data;
+
+  @override
+  StreamSubscription<List<int>> listen(
+    void Function(List<int>)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) {
+    onData?.call(_data);
+
+    return const Stream<List<int>>.empty().listen(null, onDone: onDone);
+  }
 }

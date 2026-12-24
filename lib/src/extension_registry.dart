@@ -240,19 +240,19 @@ class ExtensionRegistry {
     return false;
   }
 
-  /// Prepares the payload for a group extension.
-  ///
-  /// Uses a temporary buffer to write the subId and extension payload
-  /// seamlessly.
+  /// Writes [value] as an extension, prefixed with the subId if it belongs to a
+  /// group.
   @pragma('vm:prefer-inline')
   void _groupPayload(_Ext ext, dynamic value, Packer outPacker) {
-    outPacker.packExt(ext.id, (p) {
-      if (ext.subId != null) {
-        p.packInt(ext.subId);
-      }
+    final start = beginExt(outPacker);
 
-      ext.encode(value, p);
-    });
+    final subId = ext.subId;
+    if (subId != null) {
+      outPacker.packInt(subId);
+    }
+
+    ext.encode(value, outPacker);
+    endExt(outPacker, ext.id, start);
   }
 
   // Single-callback decoder for the Unpacker

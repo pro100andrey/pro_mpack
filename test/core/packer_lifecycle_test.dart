@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:pro_mpack/pro_mpack.dart';
@@ -101,4 +102,80 @@ void main() {
       }
     });
   });
+  group('extensions without a payload', () {
+    test('leave no stray bytes behind', () {
+      final p = Packer()
+        ..packExt(5, (_) {})
+        ..packInt(1);
+      expect(p.takeBytes(), [0xc7, 0, 5, 1]);
+    });
+
+    test('round-trip through a codec, alone and in a group', () {
+      final mp = MessagePack(
+        extensions: (mp) => mp
+          ..register<_Unit>(
+            extId: 5,
+            encoder: (_, _) {},
+            decoder: (_, _) => const _Unit(),
+          )
+          ..registerGroup(
+            extId: 6,
+            builder: (g) => g.add<_OtherUnit>(
+              subId: 1,
+              encoder: (_, _) {},
+              decoder: (_, _) => const _OtherUnit(),
+            ),
+          ),
+      );
+
+      expect(
+        mp.unpack<dynamic>(mp.pack([const _Unit(), 1, const _OtherUnit(), 2])),
+        [isA<_Unit>(), 1, isA<_OtherUnit>(), 2],
+      );
+    });
+  });
+
+  group('string headers', () {
+    test('match the UTF-8 length around every limit', () {
+      List<int> header(int n) => switch (n) {
+        <= 31 => [0xa0 | n],
+        <= 0xff => [0xd9, n],
+        <= 0xffff => [0xda, n >> 8, n & 0xff],
+        _ => [0xdb, n >> 24, (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff],
+      };
+
+      for (final char in ['a', 'я', '世', '🚀']) {
+        final width = utf8.encode(char).length;
+        for (final limit in [0, 31, 0xff, 0xffff]) {
+          for (var n = limit ~/ width - 1; n <= limit ~/ width + 1; n++) {
+            if (n < 0) {
+              continue;
+            }
+            // ASCII padding reaches the lengths that are not a multiple.
+            for (var pad = 0; pad < width; pad++) {
+              final text = char * n + 'x' * pad;
+              final body = utf8.encode(text);
+              final p = Packer()
+                ..packInt(7)
+                ..packString(text)
+                ..packInt(9);
+              expect(
+                p.takeBytes(),
+                [7, ...header(body.length), ...body, 9],
+                reason: '$n × $char + $pad',
+              );
+            }
+          }
+        }
+      }
+    });
+  });
+}
+
+class _Unit {
+  const _Unit();
+}
+
+class _OtherUnit {
+  const _OtherUnit();
 }

@@ -10,6 +10,10 @@
 - **Fix**: Extensions with a negative id can be encoded; they used to throw a `RangeError`. Registering `-1`, which could never work because it is the built-in timestamp, now throws a `MessagePackConfigurationException`.
 - **Fix**: Registering an extension takes effect even if encoding that type was attempted earlier, and replacing or adding a registration also applies to subtypes already resolved through a `polymorphic` one.
 - **Fix**: Lazy iterables are evaluated once instead of twice. An iterable that produced a different length the second time resulted in malformed output.
+- **Fix**: An extension whose encoder writes nothing is encoded correctly. It used to leave stray zero bytes in the output, which were then read as extra values.
+- **Changed**: `unpackArrayOf<T>()` and `unpackMapOf<K, V>()` return a real `List<T>` or `Map<K, V>` instead of a lazy `cast` view, so an element of the wrong type throws a `TypeError` while decoding instead of on first access. For a nil or a value of another type they throw a `MessagePackFormatException`.
+- **Performance**: In native builds a small document takes about a third fewer CPU instructions to encode and a fifth fewer to decode, `unpackArrayOf<int>()` about a third fewer, and `streamDecoder` about 40% fewer per small message. A few cases take 3-6% more: packing a single small integer, packing extensions with a payload of a few bytes, and decoding long lists of doubles.
+- **Performance**: `Unpacker.skip()` is not recursive any more, so deeply nested data cannot overflow the stack there.
 - **Docs**: Corrected examples that did not compile, and claims about allocations, web support and exceptions. Documented decoding behaviour, web limits and performance tips.
 - **Tests**: Added a cross-platform suite that CI runs on the VM, dart2js and dart2wasm.
 

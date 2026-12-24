@@ -148,7 +148,7 @@ mp.registerGroup(
         ..packArray(user.addresses), // Automatically encodes nested Address objects!
       decoder: (unpacker, length) => User(
         name: unpacker.unpackString()!,
-        // Decodes the array and views it as List<Address>
+        // Decodes straight into a List<Address>
         addresses: unpacker.unpackArrayOf<Address>(),
       ),
     );
@@ -277,7 +277,7 @@ What you get back is not always the exact type you put in:
 | `uint 64` above 2^63 - 1 (from other languages) | A negative `int`, because Dart has no unsigned 64-bit type. |
 | Unknown extension | `null` with `deserialize`, a `MessagePackConfigurationException` with `MessagePack`. |
 
-`unpackArrayOf<T>()` and `unpackMapOf<K, V>()` cast lazily: an element of the wrong type throws when you access it, not while decoding.
+`unpackArrayOf<T>()` and `unpackMapOf<K, V>()` build a real `List<T>` or `Map<K, V>`; an element of the wrong type throws a `TypeError` while decoding.
 
 ## Web Support
 

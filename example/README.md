@@ -26,7 +26,7 @@ A focused example on the low-level field-by-field primitives added in 3.1 — th
 
 * **Field-by-Field Encoding**: Framing a struct as `{ fieldId: value }` with `packMapLength`/`packArrayLength` and the typed packers — no intermediate `Map`/`List` is allocated.
 * **Forward Compatibility**: An old reader decoding a newer payload, dropping unknown fields with `Unpacker.skip()`.
-* **Typed Decoding**: Reading a map as `Map<K, V>` via `unpackMapOf<K, V>()`.
+* **Typed Decoding**: Reading a map straight into a `Map<K, V>` via `unpackMapOf<K, V>()`.
 
 ## 4. [Advanced Network Streaming](network_streaming/)
 
