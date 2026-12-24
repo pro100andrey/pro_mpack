@@ -159,3 +159,14 @@ const limitNegInt32 = -0x80000000; // -2147483648
 
 /// Standard extension type ID for timestamps.
 const extTypeTimestamp = -1;
+
+// Platform
+
+/// Whether `int` is a JavaScript number (dart2js and DDC). There every
+/// integral double, infinities included, also satisfies `is int`.
+///
+/// A compile-time constant: other targets drop the guarded branches.
+const bool isJsNumbers = identical(0, 0.0);
+
+/// The largest integer a JavaScript number holds exactly, 2^53 - 1.
+const limitJsSafeInt = 9007199254740991;

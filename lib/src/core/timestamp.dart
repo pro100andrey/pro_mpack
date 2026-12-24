@@ -25,10 +25,17 @@ abstract final class MessagePackTimestamp {
   /// extension, automatically choosing the smallest valid format
   /// (TS32, TS64, or TS96) based on range and precision.
   static void encode(BinaryWriter wr, DateTime value) {
-    final micro = (value.isUtc ? value : value.toUtc()).microsecondsSinceEpoch;
-    const million = 1_000_000;
-    final sec = (micro / million).floor();
-    final nano = ((micro % million + million) % million) * 1_000;
+    // Split off whole seconds in integer arithmetic. Dividing the microseconds
+    // as a double rounds far-away dates up to the next second, and in
+    // JavaScript `microsecondsSinceEpoch` itself is inexact past year 2255,
+    // while milliseconds and the sub-millisecond part stay exact.
+    final ms = value.millisecondsSinceEpoch;
+    final msOfSecond = ms % 1_000; // never negative
+    final sec = (ms - msOfSecond) ~/ 1_000;
+    final micro = isJsNumbers
+        ? value.microsecond
+        : value.microsecondsSinceEpoch - ms * 1_000;
+    final nano = (msOfSecond * 1_000 + micro) * 1_000;
 
     // 0x3FFFFFFFF is max 34-bit unsigned integer
     if (sec >= 0 && sec <= 0x3FFFFFFFF) {
@@ -80,30 +87,31 @@ abstract final class MessagePackTimestamp {
           isUtc: true,
         );
       case 8:
-        final data64 = rd.readUint64();
-        // TS64 format: 30 bits for nanoseconds, 34 bits for seconds.
-        // nanoSeconds = data64 >> 34
-        // seconds = data64 & 0x3FFFFFFFF (34 bits mask)
-        final nanoSeconds = (data64 >> 34) & 0x3FFFFFFF;
-        final seconds = data64 & 0x3FFFFFFFF;
-        final microseconds = seconds * 1000000 + nanoSeconds ~/ 1000;
-        return DateTime.fromMicrosecondsSinceEpoch(
-          microseconds,
-          isUtc: true,
-        );
+        // TS64 format: 30 bits of nanoseconds, then 34 bits of seconds. Read
+        // as two halves for the same reason as in [encode].
+        final high32 = rd.readUint32();
+        final low32 = rd.readUint32();
+        return _dateTime((high32 & 0x3) * 0x100000000 + low32, high32 >> 2);
       case 12:
         final nanoSeconds = rd.readUint32();
         final seconds = rd.readInt64();
-        final microseconds = seconds * 1000000 + nanoSeconds ~/ 1000;
-        return DateTime.fromMicrosecondsSinceEpoch(
-          microseconds,
-          isUtc: true,
-        );
+        return _dateTime(seconds, nanoSeconds);
       default:
         throw MessagePackFormatException(
           'Invalid timestamp length: $length',
           'Timestamps must be 4, 8, or 12 bytes long according to the spec.',
         );
     }
+  }
+
+  /// Builds the instant without going through microseconds since epoch, which
+  /// JavaScript numbers cannot hold exactly past year 2255.
+  static DateTime _dateTime(int seconds, int nanoSeconds) {
+    final micro = nanoSeconds ~/ 1_000;
+
+    return DateTime.fromMillisecondsSinceEpoch(
+      seconds * 1_000 + micro ~/ 1_000,
+      isUtc: true,
+    ).add(Duration(microseconds: micro % 1_000));
   }
 }

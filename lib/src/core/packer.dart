@@ -28,7 +28,7 @@ typedef EncodeExt = bool Function(dynamic value, Packer packer);
 ///
 /// Example:
 /// ```dart
-/// final data = packer.pack(Float(3.14)); // Encoded as float 32
+/// packer.pack(Float(3.14)); // Encoded as float 32
 /// ```
 class Float {
   /// Creates a [Float] wrapper for the given [value].
@@ -142,6 +142,9 @@ extension type Packer._(_PackerState _st) {
   }
 
   /// The underlying [BinaryWriter].
+  ///
+  /// Releasing it detaches its buffer, so a disposed [Packer] throws a
+  /// [StateError] instead of writing into a buffer that is in use elsewhere.
   @pragma('vm:prefer-inline')
   BinaryWriter get _wr => _st.writer;
 
@@ -186,6 +189,8 @@ extension type Packer._(_PackerState _st) {
       value == null ? packNull() : _packBinary(value);
 
   /// Packs a [value] as a MessagePack array.
+  ///
+  /// A lazy iterable is evaluated once, into a temporary list.
   ///
   /// Throws [MessagePackSizeException] if length exceeds [limitUint32].
   @pragma('vm:prefer-inline')
@@ -298,7 +303,13 @@ extension type Packer._(_PackerState _st) {
       case bool():
         _packBool(value);
       case int():
-        _packInt(value);
+        // In JavaScript a large or infinite double also matches `int`.
+        if (isJsNumbers &&
+            (value > limitJsSafeInt || value < -limitJsSafeInt)) {
+          _packDouble(value.toDouble());
+        } else {
+          _packInt(value);
+        }
       case Float():
         _packFloat(value);
       case double():
@@ -376,16 +387,19 @@ extension type Packer._(_PackerState _st) {
 
     switch (headerSize) {
       case 2:
-        _wr.setUint8(startPos + 1, type);
+        _wr.setInt8(startPos + 1, type);
       case 3:
-        _wr.setUint8(startPos + 1, payloadLength);
-        _wr.setUint8(startPos + 2, type);
+        _wr
+          ..setUint8(startPos + 1, payloadLength)
+          ..setInt8(startPos + 2, type);
       case 4:
-        _wr.setUint16(startPos + 1, payloadLength);
-        _wr.setUint8(startPos + 3, type);
+        _wr
+          ..setUint16(startPos + 1, payloadLength)
+          ..setInt8(startPos + 3, type);
       case 6:
-        _wr.setUint32(startPos + 1, payloadLength);
-        _wr.setUint8(startPos + 5, type);
+        _wr
+          ..setUint32(startPos + 1, payloadLength)
+          ..setInt8(startPos + 5, type);
     }
   }
 
@@ -606,17 +620,23 @@ extension type Packer._(_PackerState _st) {
   /// Throws [MessagePackSizeException] if length exceeds [limitUint32].
   @pragma('vm:prefer-inline')
   void _packArray(Iterable<dynamic> value) {
-    final length = value.length;
-
-    packArrayLength(length);
-
-    // Optimize for List to avoid iterator overhead.
+    // Keep the two loops separate. Merging them made encoding execute about 40%
+    // more instructions in AOT, even for data without a single lazy iterable.
     if (value is List) {
+      final length = value.length;
+      packArrayLength(length);
+
       for (var i = 0; i < length; i++) {
         pack(value[i]);
       }
     } else {
-      for (final item in value) {
+      // The header needs the length up front, and asking a lazy iterable for it
+      // runs the whole iterable. Evaluate it once, so that callbacks do not run
+      // twice and the header always matches the elements.
+      final list = value.toList(growable: false);
+      packArrayLength(list.length);
+
+      for (final item in list) {
         pack(item);
       }
     }
@@ -658,14 +678,15 @@ extension type Packer._(_PackerState _st) {
   /// Returns the serialized bytes and releases the internal buffer back to the
   /// pool.
   ///
-  /// * [copy]: If `true` (default), returns a copy of the bytes, allowing the
-  ///   internal buffer to be safely reused or returned to the pool. If `false`,
-  ///   returns a direct view of the buffer, which avoids allocation but is only
-  ///   valid until the buffer is modified or released.
+  /// * [copy]: If `true` (default), returns an exact-size copy and keeps the
+  ///   internal buffer for reuse. If `false`, hands the internal buffer over
+  ///   without copying and allocates a new one for the packer, so the result
+  ///   stays valid whatever happens next. That pays off for large messages;
+  ///   for small ones the default is faster.
   /// * [dispose]: If `true` (default), the internal buffer is returned to the
-  ///   pool, and this [Packer] instance is disposed and cannot be used again.
-  ///   Set to `false` to keep writing to the same packer
-  ///  (useful for streaming).
+  ///   pool and this [Packer] is disposed: packing more values or taking the
+  ///   bytes again throws a [StateError]. Set to `false` to keep writing to the
+  ///   same packer (useful for streaming).
   @pragma('vm:prefer-inline')
   Uint8List takeBytes({bool copy = true, bool dispose = true}) {
     try {
@@ -681,6 +702,7 @@ extension type Packer._(_PackerState _st) {
   /// Releases internal resources back to the pool without returning any data.
   ///
   /// Call this when you need to abandon the serializer (e.g., after an error).
+  /// Safe to call more than once, and after [takeBytes].
   @pragma('vm:prefer-inline')
   void dispose() {
     BinaryWriterPool.release(_wr);

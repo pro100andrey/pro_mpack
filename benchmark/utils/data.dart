@@ -2,7 +2,7 @@ import 'dart:typed_data';
 
 import 'models.dart';
 
-final object = {
+final Map<String, Object?> object = {
   'type': 'User',
   'id': 1,
   'name': 'John Doe',

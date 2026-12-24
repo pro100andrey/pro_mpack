@@ -17,6 +17,7 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import 'core/constants.dart';
 import 'core/exception.dart';
 import 'core/packer.dart';
 import 'core/unpacker.dart';
@@ -60,6 +61,10 @@ class ExtensionRegistry {
   /// Cached last lookup result to avoid rehashing identical types in a row.
   Type? _lastType;
   _Ext? _lastExt;
+
+  /// Runtime types in [_types] that were not registered themselves but resolved
+  /// through a polymorphic fallback. Any registration may change that result.
+  final Set<Type> _memoizedTypes = HashSet.identity();
 
   /// Fallback list for sealed-class types where runtimeType != registered Type
   /// (e.g. BigInt.parse returns _BigIntImpl, not BigInt).
@@ -220,6 +225,7 @@ class ExtensionRegistry {
       if (fallback.canHandle(value)) {
         // Cache for future O(1) lookups.
         _types[type] = fallback;
+        _memoizedTypes.add(type);
         _lastType = type;
         _lastExt = fallback;
 
@@ -270,6 +276,8 @@ class ExtensionRegistry {
   /// Internal type registration logic with duplicate handling and cache
   /// invalidation.
   void _putType(Type type, _Ext ext, {required bool polymorphic}) {
+    _forgetResolvedTypes();
+
     final oldExt = _types[type];
 
     if (oldExt != null) {
@@ -280,17 +288,24 @@ class ExtensionRegistry {
         );
       }
 
-      // Cleanup old registration and clear all caches to ensure consistency.
       _sealedFallback.remove(oldExt);
-      _unhandledTypes.clear();
-      _lastType = null;
-      _lastExt = null;
     }
 
     _types[type] = ext;
     if (polymorphic) {
       _sealedFallback.add(ext);
     }
+  }
+
+  /// Drops everything learned from earlier encodes, successful or not. Only
+  /// explicit registrations survive.
+  void _forgetResolvedTypes() {
+    _memoizedTypes
+      ..forEach(_types.remove)
+      ..clear();
+    _unhandledTypes.clear();
+    _lastType = null;
+    _lastExt = null;
   }
 
   /// Internal decoder registration logic.
@@ -312,6 +327,13 @@ class ExtensionRegistry {
       throw MessagePackConfigurationException(
         'Extension id $extId is out of range (-128..127).',
         'Use an id within the MessagePack ext type range.',
+      );
+    }
+
+    if (extId == extTypeTimestamp) {
+      throw const MessagePackConfigurationException(
+        'Extension id -1 is reserved for timestamps.',
+        'DateTime is supported out of the box; pick another id.',
       );
     }
   }
@@ -387,8 +409,8 @@ class MessagePackGroup {
   /// ```dart
   /// group.add<Circle>(
   ///   subId: 1,
-  ///   encoder: (c, ctx) => ctx.pack(c.radius),
-  ///   decoder: (d, ctx) => Circle(ctx.unpack<double>(d)),
+  ///   encoder: (circle, packer) => packer.packDouble(circle.radius),
+  ///   decoder: (unpacker, length) => Circle(unpacker.unpackDouble()!),
   /// );
   /// ```
   void add<T>({

@@ -20,9 +20,10 @@ issues, PRDs, tests, and code comments; avoid the listed synonyms.
   `BinaryReader`). Two entry points over the grammar: `unpack()` **materializes** a
   value; `skip()` **advances** past one value without materializing.
 
-- **Scanner** — `MessagePackScanner`, a zero-allocation walk over the grammar on the
-  streaming reader (`StreamBinaryReader`) that measures/skips one value to find
-  message boundaries. Shares the grammar with `Unpacker`; the readers stay separate.
+- **Scanner** — `MessagePackScanner`, a resumable flat walk over the grammar that finds
+  message boundaries in a chunked stream. Its whole state is a few counters, so a chunk
+  may end anywhere and no byte is scanned twice. Shares the grammar with
+  `Unpacker.skip()`; the walks stay separate.
 
 ## Extensions
 

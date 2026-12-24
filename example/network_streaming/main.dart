@@ -3,7 +3,7 @@
 // Simulates an IoT/telemetry protocol: nested `TelemetryPacket`/`SensorData`
 // models are registered as extensions, serialized back-to-back (MessagePack
 // is self-framing), then fed through `streamDecoder` in 5-byte chunks to prove
-// the zero-allocation transformer reassembles whole objects across chunk
+// the transformer reassembles whole objects across chunk
 // boundaries.
 //
 // Run: `dart run example/network_streaming/main.dart`
@@ -54,7 +54,7 @@ void main() async {
   // MessagePack formats are self-describing, so they act as their own framing.
   final allBytes = packets.map(mp.pack).expand((b) => b).toList();
 
-  // 4. Create a stream and apply the zero-allocation MessagePack streamDecoder
+  // 4. Create a stream and apply the MessagePack streamDecoder
   final controller = StreamController<List<int>>();
   final telemetryStream = controller.stream.transform(mp.streamDecoder);
 

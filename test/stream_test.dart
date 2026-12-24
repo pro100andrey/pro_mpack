@@ -143,5 +143,132 @@ void main() {
 
       expect(results, [point]);
     });
+
+    test('reports a stream that ends inside a message', () async {
+      final bytes = mp.packAll([
+        1,
+        {'a': 'hello'},
+      ]);
+
+      // Every cut inside the second message, header bytes included.
+      for (var cut = 2; cut < bytes.length; cut++) {
+        await expectLater(
+          Stream<List<int>>.value(
+            bytes.sublist(0, cut),
+          ).transform(mp.streamDecoder),
+          emitsInOrder([1, emitsError(isA<MessagePackFormatException>())]),
+          reason: 'cut at $cut',
+        );
+      }
+    });
+
+    test('completes normally on a message boundary', () async {
+      expect(
+        await Stream<List<int>>.value(
+          mp.packAll([1, 2]),
+        ).transform(mp.streamDecoder).toList(),
+        [1, 2],
+      );
+      expect(
+        await const Stream<List<int>>.empty()
+            .transform(mp.streamDecoder)
+            .toList(),
+        isEmpty,
+      );
+    });
+
+    test('finds the same boundaries for every chunk size', () async {
+      final custom = MessagePack(
+        extensions: (mp) => mp.register<Point>(
+          extId: 10,
+          encoder: (p, pk) => pk
+            ..packInt(p.x)
+            ..packInt(p.y),
+          decoder: (u, l) => Point(u.unpackInt()!, u.unpackInt()!),
+        ),
+      );
+      // One value per wire shape: every length-prefix width and nesting kind.
+      final values = <Object?>[
+        null, true, 1, -1, 200, 70000, 1.5, Float(1.5), //
+        '', 'short', 'x' * 40, 'y' * 300, 'z' * 70000,
+        Uint8List(3), Uint8List(300), Uint8List(70000),
+        <Object?>[],
+        [
+          1,
+          [
+            2,
+            [3],
+          ],
+        ],
+        List.filled(20, 7),
+        List.filled(70000, 7),
+        <Object?, Object?>{},
+        {
+          'k': {
+            'n': [1, 2],
+          },
+        },
+        {for (var i = 0; i < 20; i++) i: '$i'},
+        DateTime.utc(2024), DateTime.utc(1960), Point(1, 2), Point(70000, -9),
+        [
+          Point(1, 2),
+          {'p': Point(3, 4)},
+        ],
+      ];
+      final bytes = custom.packAll(values);
+      final expected = custom.unpackAll(bytes);
+
+      for (final size in [1, 2, 3, 7, 64, 1000, 65536, bytes.length]) {
+        final chunks = [
+          for (var i = 0; i < bytes.length; i += size)
+            bytes.sublist(i, (i + size).clamp(0, bytes.length)),
+        ];
+        expect(
+          await Stream<List<int>>.fromIterable(
+            chunks,
+          ).transform(custom.streamDecoder).toList(),
+          expected,
+          reason: 'chunk size $size',
+        );
+      }
+    });
+
+    test('decoded binaries are not overwritten by later chunks', () async {
+      final a = Uint8List(50)..fillRange(0, 50, 1);
+      final b = Uint8List(50)..fillRange(0, 50, 2);
+      final bytes = mp.packAll([a, b]);
+      final chunks = [
+        for (var i = 0; i < bytes.length; i += 9)
+          bytes.sublist(i, (i + 9).clamp(0, bytes.length)),
+      ];
+
+      final out = await Stream<List<int>>.fromIterable(
+        chunks,
+      ).transform(mp.streamDecoder).toList();
+      expect(out, [a, b]);
+    });
+
+    test('scan cost does not grow with the number of chunks', () async {
+      // 64-byte chunks over ~850 KB. Rescanning from the start of the message
+      // on every chunk takes tens of seconds here; one pass takes ~20 ms.
+      final list = List.generate(200000, (i) => i);
+      final bytes = mp.pack(list);
+      final chunks = [
+        for (var i = 0; i < bytes.length; i += 64)
+          Uint8List.sublistView(bytes, i, (i + 64).clamp(0, bytes.length)),
+      ];
+
+      final out = await Stream<List<int>>.fromIterable(
+        chunks,
+      ).transform(mp.streamDecoder).toList();
+      expect(out.single, list);
+    }, timeout: const Timeout(Duration(seconds: 8)));
+
+    test('rejects the reserved byte 0xc1', () async {
+      await expectLater(
+        Stream<List<int>>.value([1, 0xc1]).transform(mp.streamDecoder),
+        emitsInOrder([1, emitsError(isA<FormatException>()), emitsDone]),
+      );
+    });
   });
 }

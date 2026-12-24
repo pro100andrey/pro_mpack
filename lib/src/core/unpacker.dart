@@ -32,12 +32,11 @@ final _emptyBuffer = Uint8List(0);
 /// A high-performance MessagePack deserializer.
 ///
 /// [Unpacker] is implemented as an `extension type` over a [BinaryReader] from
-/// `pro_binary`, providing a zero-overhead wrapper for decoding MessagePack
-/// data.
+/// `pro_binary`.
 ///
 /// **Features:**
-/// - **Zero-Overhead**: No extra memory or object allocation for the wrapper.
-/// - **Efficient Decoding**: Stream-like parsing with minimal branching.
+/// - **Typed or dynamic**: `unpackX` methods for known shapes, [unpack] for
+///   everything else, [skip] to pass over a value without decoding it.
 /// - **Buffer Reuse**: Supports [rebind] to switch buffers without
 ///   re-allocating the reader or unpacker instances.
 ///
@@ -80,10 +79,15 @@ extension type Unpacker._(_UnpackerState _st) {
   bool get hasBytesAvailable => _rd.availableBytes > 0;
 
   /// Reads [length] bytes directly from the underlying buffer.
+  ///
+  /// Returns a view, not a copy; see [unpackBinary].
   @pragma('vm:prefer-inline')
   Uint8List readBytes(int length) => _rd.readBytes(length);
 
-  /// Returns the bytes remaining in the buffer from the current position.
+  /// Reads all bytes from the current position to the end of the buffer.
+  ///
+  /// Despite being a getter this **consumes** them: a second call returns an
+  /// empty list. Returns a view, not a copy; see [unpackBinary].
   @pragma('vm:prefer-inline')
   Uint8List get remainingBytes => _rd.readRemainingBytes();
 
@@ -113,20 +117,34 @@ extension type Unpacker._(_UnpackerState _st) {
 
   /// Unpacks the next value as binary data ([Uint8List]).
   ///
+  /// The result is a view of the source buffer: it changes if that buffer does,
+  /// and keeps the whole buffer in memory while it is alive. Use
+  /// `Uint8List.fromList` to detach it.
+  ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
   Uint8List? unpackBinary() => _readNullable(_unpackBinary);
 
   /// Unpacks the next value as an array ([List]).
   ///
+  /// The list has a fixed length (an empty one is unmodifiable); call
+  /// `toList()` to get a growable copy.
+  ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
   List<dynamic>? unpackArray() => _readNullable(_unpackArray);
 
   /// Unpacks the next value as an array of a specific type [T].
+  ///
+  /// The elements are decoded first and then wrapped with `List.cast`, so an
+  /// element of the wrong type throws a [TypeError] when it is accessed, not
+  /// here. Throws if the value is a MessagePack nil byte.
   List<T> unpackArrayOf<T>() => unpackArray()!.cast<T>();
 
   /// Unpacks the next value as a [Map].
+  ///
+  /// If a key occurs more than once, the last value wins. An empty map is
+  /// unmodifiable.
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
@@ -134,6 +152,9 @@ extension type Unpacker._(_UnpackerState _st) {
 
   /// Unpacks the next value as a map with keys of type [K] and values of type
   /// [V].
+  ///
+  /// The entries are decoded first and then wrapped with `Map.cast`, so an
+  /// entry of the wrong type throws a [TypeError] when accessed, not here.
   ///
   /// Throws if the value is a MessagePack nil byte; for a nullable map use
   /// [unpackMap] and cast yourself.
@@ -183,9 +204,15 @@ extension type Unpacker._(_UnpackerState _st) {
   ///
   /// This is the primary method for decoding any MessagePack-encoded value.
   ///
+  /// An extension type is passed to the `decodeExt` callback; without one its
+  /// payload is skipped and the result is `null`. A `uint 64` above 2^63 - 1
+  /// comes back negative on native and WebAssembly, and any integer outside
+  /// ±(2^53 - 1) throws [UnsupportedError] in JavaScript.
+  ///
   /// Throws [MessagePackFormatException] if the buffer is empty or contains
   /// invalid MessagePack data.
-  /// Throws [RangeError] if the buffer is exhausted prematurely mid-value.
+  /// Throws [RangeError] if the buffer is exhausted prematurely mid-value, and
+  /// [FormatException] if a string is not valid UTF-8.
   @pragma('vm:prefer-inline')
   dynamic unpack() {
     if (!hasBytesAvailable) {

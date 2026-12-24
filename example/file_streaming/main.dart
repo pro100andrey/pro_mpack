@@ -108,7 +108,7 @@ void main() async {
   await headerFile.close();
   final byteStream = file.openRead(5);
 
-  // Pipe the remaining bytes into the zero-allocation streamDecoder
+  // Pipe the remaining bytes into the streamDecoder
   final tickStream = byteStream.transform(mp.streamDecoder);
 
   await for (final data in tickStream) {

@@ -28,3 +28,14 @@ jobs:
 
       - name: Run tests
         run: dart test
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run web tests (dart2js)
+        run: dart test -p node test/web
+
+      - name: Run web tests (dart2wasm)
+        run: dart test -p node -c dart2wasm test/web

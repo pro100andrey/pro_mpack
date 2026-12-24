@@ -1,5 +1,18 @@
 <!-- markdownlint-disable-file MD025 -->
 
+# 3.3.0
+
+- **Fix**: `DateTime` values far from 1970 that have a fractional second no longer shift by a second. `9999-12-31 23:59:59.999999` used to be encoded as `10000-01-01 00:00:00.999999`. Data written by earlier versions with such dates is already wrong and is not corrected on read.
+- **Fix**: JavaScript builds can encode and decode integers above 32 bits, `DateTime` with milliseconds or before 1970, infinities and large doubles. All of these used to throw. Requires `pro_binary` 6.2.0.
+- **Fix**: `streamDecoder` reports a `MessagePackFormatException` when the source ends inside a message. The incomplete message used to be dropped silently.
+- **Fix**: `streamDecoder` no longer rescans a message from its first byte on every chunk, which made large fragmented messages quadratically slow.
+- **Fix**: Using a `Packer` after `takeBytes()` or `dispose()` throws a `StateError`. It used to write into a pooled buffer and could corrupt an unrelated message. Repeated `dispose()` is now a safe no-op instead of giving one buffer to two packers.
+- **Fix**: Extensions with a negative id can be encoded; they used to throw a `RangeError`. Registering `-1`, which could never work because it is the built-in timestamp, now throws a `MessagePackConfigurationException`.
+- **Fix**: Registering an extension takes effect even if encoding that type was attempted earlier, and replacing or adding a registration also applies to subtypes already resolved through a `polymorphic` one.
+- **Fix**: Lazy iterables are evaluated once instead of twice. An iterable that produced a different length the second time resulted in malformed output.
+- **Docs**: Corrected examples that did not compile, and claims about allocations, web support and exceptions. Documented decoding behaviour, web limits and performance tips.
+- **Tests**: Added a cross-platform suite that CI runs on the VM, dart2js and dart2wasm.
+
 # 3.2.0
 
 **Update Deps**: meta: '>=1.18.0 <2.0.0'

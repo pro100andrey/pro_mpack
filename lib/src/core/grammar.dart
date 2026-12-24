@@ -3,8 +3,8 @@
 /// This describes, per header byte, the *shape* of the value that follows:
 /// which structural category it is and how a skip-walk advances past it. It is
 /// the single source of truth shared by the two skip-walkers —
-/// `MessagePackScanner` (streaming reader) and `Unpacker.skip()` (complete
-/// buffer reader) — so the streaming-skip path cannot drift from the
+/// `MessagePackScanner` (resumable, chunk by chunk) and `Unpacker.skip()`
+/// (complete buffer) — so the streaming-skip path cannot drift from the
 /// buffered-skip path, and no third copy of the framing rules is introduced.
 ///
 /// The materializing `Unpacker.unpack()` keeps its own hot-path switch: it is

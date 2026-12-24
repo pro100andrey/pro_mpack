@@ -1,0 +1,14 @@
+# Replaces .gitignore for `dart pub publish`, so it repeats what matters here.
+build/
+coverage/
+doc/api/
+pubspec.lock
+pubspec_overrides.yaml
+benchmark.md
+*.js
+*.js.deps
+*.js.map
+
+# Maintainer notes, not useful to package users.
+agents/
+CONTEXT.md

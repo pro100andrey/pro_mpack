@@ -24,6 +24,13 @@ class _Dog implements _Animal {
 
 void main() {
   group('ExtensionRegistry (direct seam)', () {
+    /// Asserts that [value] encodes to exactly [bytes].
+    void expectEncodes(ExtensionRegistry r, Object? value, List<int> bytes) {
+      final p = Packer(encodeExt: r.encodeExt);
+      expect(r.encodeExt(value, p), isTrue, reason: 'should be handled');
+      expect(p.takeBytes(), bytes);
+    }
+
     /// Encodes [value] through the registry's bound callback, returning whether
     /// it was handled and the bytes written.
     (bool, Uint8List) encode(ExtensionRegistry r, Object? value) {
@@ -114,6 +121,103 @@ void main() {
           encoder: (a, p) => p.packInt(a.legs),
           decoder: (u, l) => _Dog(),
         ),
+        throwsA(isA<MessagePackConfigurationException>()),
+      );
+    });
+
+    test('registering a type after a failed encode takes effect', () {
+      final r = ExtensionRegistry();
+      expect(encode(r, const _Boxed(1)).$1, isFalse);
+
+      r.register<_Boxed>(
+        extId: 1,
+        encoder: (b, p) => p.packInt(b.value),
+        decoder: (u, l) => _Boxed(u.unpackInt()!),
+      );
+
+      expectEncodes(r, const _Boxed(1), [0xd4, 1, 1]);
+    });
+
+    test('registering a polymorphic base after a failed encode works', () {
+      final r = ExtensionRegistry();
+      // Another type in between, so only the negative cache remembers _Dog.
+      expect(encode(r, _Dog()).$1, isFalse);
+      expect(encode(r, const _Boxed(1)).$1, isFalse);
+
+      r.register<_Animal>(
+        extId: 1,
+        polymorphic: true,
+        encoder: (a, p) => p.packInt(a.legs),
+        decoder: (u, l) => _Dog(),
+      );
+
+      expectEncodes(r, _Dog(), [0xd4, 1, 4]);
+    });
+
+    test('a memoized subtype can still be registered on its own', () {
+      final r = ExtensionRegistry()
+        ..register<_Animal>(
+          extId: 1,
+          polymorphic: true,
+          encoder: (a, p) => p.packInt(a.legs),
+          decoder: (u, l) => _Dog(),
+        );
+      expectEncodes(r, _Dog(), [0xd4, 1, 4]);
+
+      r.register<_Dog>(
+        extId: 2,
+        encoder: (d, p) => p.packInt(d.legs),
+        decoder: (u, l) => _Dog(),
+      );
+
+      expectEncodes(r, _Dog(), [0xd4, 2, 4]);
+    });
+
+    test('overwriting a polymorphic base also updates memoized subtypes', () {
+      final r = ExtensionRegistry(allowOverwrite: true);
+      void register(int offset) => r.register<_Animal>(
+        extId: 1,
+        polymorphic: true,
+        encoder: (a, p) => p.packInt(a.legs + offset),
+        decoder: (u, l) => _Dog(),
+      );
+
+      register(0);
+      expectEncodes(r, _Dog(), [0xd4, 1, 4]);
+
+      register(10);
+      expectEncodes(r, _Dog(), [0xd4, 1, 14]);
+    });
+
+    test('negative extension ids round-trip', () {
+      for (final id in [-2, -5, -128]) {
+        final mp = MessagePack(
+          extensions: (mp) => mp.register<_Boxed>(
+            extId: id,
+            encoder: (b, p) => p.packInt(b.value),
+            decoder: (u, l) => _Boxed(u.unpackInt()!),
+          ),
+        );
+
+        final bytes = mp.pack(const _Boxed(7));
+        expect(bytes, [0xd4, id & 0xff, 7]);
+        expect(mp.unpack<_Boxed>(bytes).value, 7);
+      }
+    });
+
+    test('extension id -1 is reserved for timestamps', () {
+      final r = ExtensionRegistry();
+
+      expect(
+        () => r.register<_Boxed>(
+          extId: -1,
+          encoder: (b, p) => p.packInt(b.value),
+          decoder: (u, l) => const _Boxed(0),
+        ),
+        throwsA(isA<MessagePackConfigurationException>()),
+      );
+      expect(
+        () => r.registerGroup(extId: -1, builder: (_) {}),
         throwsA(isA<MessagePackConfigurationException>()),
       );
     });
