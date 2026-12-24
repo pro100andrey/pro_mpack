@@ -125,8 +125,11 @@ class ExtensionRegistry {
       decoder: decoder,
     );
 
+    // Check before changing anything: a refused registration must not leave the
+    // type mapped to an id that belongs to another decoder.
+    _checkIdIsFree(extId);
     _putType(T, ext, polymorphic: polymorphic);
-    _putDecoder(extId, ext);
+    _decoders[_extIndex(extId)] = ext;
   }
 
   /// Registers a group of related types under a single [extId].
@@ -135,12 +138,7 @@ class ExtensionRegistry {
     required void Function(MessagePackGroup group) builder,
   }) {
     _checkExtId(extId);
-    if (!_allowOverwrite && _decoders[_extIndex(extId)] != null) {
-      throw MessagePackConfigurationException(
-        'Extension id $extId is already registered.',
-        'Use a different extId or enable allowOverwrite.',
-      );
-    }
+    _checkIdIsFree(extId);
 
     // Sub-decoder table filled by the group builder.
     final subs = HashMap<int, _Ext>();
@@ -308,17 +306,14 @@ class ExtensionRegistry {
     _lastExt = null;
   }
 
-  /// Internal decoder registration logic.
-  void _putDecoder(int extId, _Ext ext) {
-    final i = _extIndex(extId);
-    if (!_allowOverwrite && _decoders[i] != null) {
+  /// Throws if [extId] already has a decoder and overwriting is not allowed.
+  void _checkIdIsFree(int extId) {
+    if (!_allowOverwrite && _decoders[_extIndex(extId)] != null) {
       throw MessagePackConfigurationException(
         'Extension id $extId is already registered.',
-        'Use a different extId.',
+        'Use a different extId or enable allowOverwrite.',
       );
     }
-
-    _decoders[i] = ext;
   }
 
   /// Validates that the [extId] is within the legal MessagePack range.

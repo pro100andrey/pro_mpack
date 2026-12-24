@@ -221,5 +221,28 @@ void main() {
         throwsA(isA<MessagePackConfigurationException>()),
       );
     });
+
+    test('a refused registration does not map the type', () {
+      final r = ExtensionRegistry()
+        ..register<_Boxed>(
+          extId: 1,
+          encoder: (v, p) => p.packInt(v.value),
+          decoder: (u, _) => _Boxed(u.unpackInt()!),
+        );
+
+      expect(
+        () => r.register<_Animal>(
+          extId: 1,
+          encoder: (v, p) => p.packInt(v.legs),
+          decoder: (_, _) => _Dog(),
+          polymorphic: true,
+        ),
+        throwsA(isA<MessagePackConfigurationException>()),
+      );
+      expect(r.hasCachedType(_Animal), isFalse);
+      expect(r.fallbackCount, 0);
+      expect(encode(r, _Dog()).$1, isFalse);
+      expectEncodes(r, const _Boxed(7), [0xd4, 1, 7]);
+    });
   });
 }
