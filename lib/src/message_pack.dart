@@ -3,7 +3,7 @@
 ///
 /// This library provides a high-performance MessagePack [Codec] implementation
 /// with support for custom extensions, type groups, and advanced performance
-/// optimizations like inline caching and zero-allocation buffer management.
+/// optimizations like inline caching and pooled output buffers.
 ///
 /// The extension-resolution engine (type→encoder and extId→decoder lookups, the
 /// four-layer encode cache, group routing, and cache invalidation) lives in
@@ -82,7 +82,10 @@ class MessagePack extends Codec<dynamic, Uint8List> {
   Converter<Uint8List, dynamic> get decoder => _dec;
 
   /// Returns a [StreamTransformer] that decodes a stream of MessagePack bytes
-  /// into a stream of objects.
+  /// into a stream of objects. Messages may be split across chunks anywhere.
+  ///
+  /// A `Stream<Uint8List>` such as `Socket` needs `.cast<List<int>>()` first.
+  /// See [MessagePackStreamTransformer] for how errors are reported.
   StreamTransformer<List<int>, dynamic> get streamDecoder =>
       MessagePackStreamTransformer(this);
 
@@ -90,15 +93,16 @@ class MessagePack extends Codec<dynamic, Uint8List> {
 
   /// Registers a custom extension for type [T].
   ///
-  /// [extId] must be in the MessagePack range (-128..127) and unique unless
-  /// `allowOverwrite` is enabled.
+  /// [extId] must be within -128..127 and unique unless `allowOverwrite` is
+  /// enabled. `-1` is taken by the built-in timestamp, and the specification
+  /// reserves all negative ids for predefined types, so prefer 0..127.
   ///
   /// Example:
   /// ```dart
   /// mp.register<Color>(
   ///   extId: 10,
-  ///   encoder: (c, ctx) => ctx.pack(c.value),
-  ///   decoder: (d, ctx) => Color(ctx.unpack<int>(d)),
+  ///   encoder: (color, packer) => packer.packInt(color.value),
+  ///   decoder: (unpacker, length) => Color(unpacker.unpackInt()!),
   /// );
   /// ```
   void register<T>({
@@ -135,7 +139,9 @@ class MessagePack extends Codec<dynamic, Uint8List> {
   ///     );
   ///     g.add<Rectangle>(
   ///       subId: 2,
-  ///       encoder: (r, p) => p.packAll([r.w, r.h]),
+  ///       encoder: (r, p) => p
+  ///         ..packDouble(r.w)
+  ///         ..packDouble(r.h),
   ///       decoder: (u, l) {
   ///         final w = u.unpackDouble()!;
   ///         final h = u.unpackDouble()!;

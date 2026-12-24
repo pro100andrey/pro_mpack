@@ -78,13 +78,16 @@ Uint8List serializeAll(
 
 /// Deserializes a single value from a MessagePack [buffer].
 ///
-/// The function reads the first complete MessagePack object from the buffer.
+/// The function reads the first complete MessagePack object from the buffer and
+/// ignores anything after it; use [deserializeAll] to read every value.
 ///
-/// [decodeExt] can be provided to handle custom extension types.
+/// [decodeExt] can be provided to handle custom extension types. Without it an
+/// extension other than the built-in timestamp is decoded as `null`.
 ///
 /// Throws a [MessagePackException] if the buffer contains invalid MessagePack
 /// data or is empty.
 /// Throws a [RangeError] if the buffer is exhausted prematurely mid-value.
+/// Throws a [FormatException] if a string is not valid UTF-8.
 @pragma('vm:prefer-inline')
 dynamic deserialize(Uint8List buffer, {DecodeExt? decodeExt}) {
   final unpacker = Unpacker(buffer: buffer, decodeExt: decodeExt);
@@ -101,6 +104,7 @@ dynamic deserialize(Uint8List buffer, {DecodeExt? decodeExt}) {
 /// Throws a [MessagePackException] if any part of the buffer contains invalid
 /// MessagePack data.
 /// Throws a [RangeError] if the buffer is exhausted prematurely mid-value.
+/// Throws a [FormatException] if a string is not valid UTF-8.
 @pragma('vm:prefer-inline')
 List<dynamic> deserializeAll(Uint8List buffer, {DecodeExt? decodeExt}) {
   final unpacker = Unpacker(buffer: buffer, decodeExt: decodeExt);

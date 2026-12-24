@@ -28,7 +28,7 @@ typedef EncodeExt = bool Function(dynamic value, Packer packer);
 ///
 /// Example:
 /// ```dart
-/// final data = packer.pack(Float(3.14)); // Encoded as float 32
+/// packer.pack(Float(3.14)); // Encoded as float 32
 /// ```
 class Float {
   /// Creates a [Float] wrapper for the given [value].
@@ -46,7 +46,7 @@ typedef _PackerState = ({BinaryWriter writer, dynamic encodeExt});
 
 /// The single ext-header format table: maps an extension payload [length] to
 /// its `(marker, headerSize)`. Consulted by both ext-write strategies — the
-/// reserve-then-shift path in `packExt` and the forward-write path in
+/// reserve-then-adjust path in [endExt] and the forward-write path in
 /// `_writeExtHeader` — so the two cannot disagree on framing.
 ///
 /// `headerSize` is the total header byte count including the marker and the
@@ -64,6 +64,54 @@ typedef _PackerState = ({BinaryWriter writer, dynamic encodeExt});
   <= limitUint16 => (fExt16, 4),
   _ => (fExt32, 6),
 };
+
+/// Space reserved for an ext header before its payload is known: the size of an
+/// ext8 header, which fits most objects and then needs no adjustment.
+const _extHeaderReserve = 3;
+
+/// Starts an extension whose payload is about to be written to [packer] and
+/// returns the position to pass to [endExt].
+///
+/// Together they do what [Packer.packExt] does without a builder closure. Not
+/// exported from `pro_mpack.dart`: leaving out [endExt] corrupts the output.
+@pragma('vm:prefer-inline')
+int beginExt(Packer packer) => packer._wr.reserve(_extHeaderReserve);
+
+/// Completes the extension started at [start] by [beginExt]: picks the smallest
+/// header for the payload and moves the payload if that differs from the
+/// reserve.
+void endExt(Packer packer, int type, int start) {
+  final wr = packer._wr;
+  final payloadStart = start + _extHeaderReserve;
+  final payloadLength = wr.bytesWritten - payloadStart;
+
+  final (marker, headerSize) = _extHeaderFor(payloadLength);
+
+  if (headerSize < _extHeaderReserve) {
+    wr.shiftBytes(payloadStart, wr.bytesWritten, start + headerSize);
+  } else if (headerSize > _extHeaderReserve) {
+    wr.insertGap(payloadStart, headerSize - _extHeaderReserve);
+  }
+
+  wr.setUint8(start, marker);
+
+  switch (headerSize) {
+    case 2:
+      wr.setInt8(start + 1, type);
+    case 3:
+      wr
+        ..setUint8(start + 1, payloadLength)
+        ..setInt8(start + 2, type);
+    case 4:
+      wr
+        ..setUint16(start + 1, payloadLength)
+        ..setInt8(start + 3, type);
+    case 6:
+      wr
+        ..setUint32(start + 1, payloadLength)
+        ..setInt8(start + 5, type);
+  }
+}
 
 /// A high-performance MessagePack serializer.
 ///
@@ -142,6 +190,9 @@ extension type Packer._(_PackerState _st) {
   }
 
   /// The underlying [BinaryWriter].
+  ///
+  /// Releasing it detaches its buffer, so a disposed [Packer] throws a
+  /// [StateError] instead of writing into a buffer that is in use elsewhere.
   @pragma('vm:prefer-inline')
   BinaryWriter get _wr => _st.writer;
 
@@ -187,6 +238,8 @@ extension type Packer._(_PackerState _st) {
 
   /// Packs a [value] as a MessagePack array.
   ///
+  /// A lazy iterable is evaluated once, into a temporary list.
+  ///
   /// Throws [MessagePackSizeException] if length exceeds [limitUint32].
   @pragma('vm:prefer-inline')
   void packArray(Iterable<dynamic>? value) =>
@@ -215,13 +268,9 @@ extension type Packer._(_PackerState _st) {
       case <= 15:
         _wr.writeUint8(fFixArrayPrefix | count);
       case <= limitUint16:
-        _wr
-          ..writeUint8(fArray16)
-          ..writeUint16(count);
+        _wr.writeTaggedUint16(fArray16, count);
       case <= limitUint32:
-        _wr
-          ..writeUint8(fArray32)
-          ..writeUint32(count);
+        _wr.writeTaggedUint32(fArray32, count);
       default:
         throw const MessagePackSizeException(
           'Array is too big to be serialized with MessagePack.',
@@ -245,13 +294,9 @@ extension type Packer._(_PackerState _st) {
       case <= 15:
         _wr.writeUint8(fFixMapPrefix | count);
       case <= limitUint16:
-        _wr
-          ..writeUint8(fMap16)
-          ..writeUint16(count);
+        _wr.writeTaggedUint16(fMap16, count);
       case <= limitUint32:
-        _wr
-          ..writeUint8(fMap32)
-          ..writeUint32(count);
+        _wr.writeTaggedUint32(fMap32, count);
       default:
         throw const MessagePackSizeException(
           'Map is too big to be serialized with MessagePack.',
@@ -290,7 +335,7 @@ extension type Packer._(_PackerState _st) {
   /// natively supported and no [EncodeExt] was provided or handled the type.
   /// Throws a [MessagePackSizeException] if a string or collection exceeds
   /// the 4GB MessagePack limit.
-  @pragma('vm:prefer-inline')
+  @pragma('vm:never-inline')
   void pack(dynamic value) {
     switch (value) {
       case null:
@@ -298,7 +343,13 @@ extension type Packer._(_PackerState _st) {
       case bool():
         _packBool(value);
       case int():
-        _packInt(value);
+        // In JavaScript a large or infinite double also matches `int`.
+        if (isJsNumbers &&
+            (value > limitJsSafeInt || value < -limitJsSafeInt)) {
+          _packDouble(value.toDouble());
+        } else {
+          _packInt(value);
+        }
       case Float():
         _packFloat(value);
       case double():
@@ -343,9 +394,8 @@ extension type Packer._(_PackerState _st) {
   /// Packs a custom extension payload.
   ///
   /// The [builder] receives the current [Packer] to write the payload.
-  /// Uses zero-allocation in-place buffer shifting to dynamically calculate
-  /// the extension header size after the payload is written.
-  @pragma('vm:prefer-inline')
+  /// The payload is written straight into the output buffer; its header is
+  /// filled in afterwards, once the payload size is known.
   void packExt(int type, void Function(Packer) builder) {
     if (type < -128 || type > 127) {
       throw const MessagePackConfigurationException(
@@ -354,39 +404,9 @@ extension type Packer._(_PackerState _st) {
       );
     }
 
-    const maxHeaderSize = 6; // Max header size for ext formats (ext32)
-
-    final startPos = _wr.reserve(maxHeaderSize);
-
+    final start = beginExt(this);
     builder(this);
-
-    final payloadLength = _wr.bytesWritten - startPos - maxHeaderSize;
-
-    final (marker, headerSize) = _extHeaderFor(payloadLength);
-
-    if (headerSize < maxHeaderSize) {
-      _wr.shiftBytes(
-        startPos + maxHeaderSize,
-        _wr.bytesWritten,
-        startPos + headerSize,
-      );
-    }
-
-    _wr.setUint8(startPos, marker);
-
-    switch (headerSize) {
-      case 2:
-        _wr.setUint8(startPos + 1, type);
-      case 3:
-        _wr.setUint8(startPos + 1, payloadLength);
-        _wr.setUint8(startPos + 2, type);
-      case 4:
-        _wr.setUint16(startPos + 1, payloadLength);
-        _wr.setUint8(startPos + 3, type);
-      case 6:
-        _wr.setUint32(startPos + 1, payloadLength);
-        _wr.setUint8(startPos + 5, type);
-    }
+    endExt(this, type, start);
   }
 
   /// Writes a MessagePack ext format with the given [type] and [data].
@@ -454,21 +474,13 @@ extension type Packer._(_PackerState _st) {
       case <= limitInt8:
         _wr.writeUint8(value);
       case <= limitUint8:
-        _wr
-          ..writeUint8(fUint8)
-          ..writeUint8(value);
+        _wr.writeTaggedUint8(fUint8, value);
       case <= limitUint16:
-        _wr
-          ..writeUint8(fUint16)
-          ..writeUint16(value);
+        _wr.writeTaggedUint16(fUint16, value);
       case <= limitUint32:
-        _wr
-          ..writeUint8(fUint32)
-          ..writeUint32(value);
+        _wr.writeTaggedUint32(fUint32, value);
       default:
-        _wr
-          ..writeUint8(fUint64)
-          ..writeUint64(value);
+        _wr.writeTaggedUint64(fUint64, value);
     }
   }
 
@@ -479,118 +491,96 @@ extension type Packer._(_PackerState _st) {
       case >= limitNegFixInt:
         _wr.writeInt8(value);
       case >= limitNegInt8:
-        _wr
-          ..writeUint8(fInt8)
-          ..writeInt8(value);
+        _wr.writeTaggedInt8(fInt8, value);
       case >= limitNegInt16:
-        _wr
-          ..writeUint8(fInt16)
-          ..writeInt16(value);
+        _wr.writeTaggedInt16(fInt16, value);
       case >= limitNegInt32:
-        _wr
-          ..writeUint8(fInt32)
-          ..writeInt32(value);
+        _wr.writeTaggedInt32(fInt32, value);
       default:
-        _wr
-          ..writeUint8(fInt64)
-          ..writeInt64(value);
+        _wr.writeTaggedInt64(fInt64, value);
     }
   }
 
   /// Packs a [Float] wrapper as a 32-bit float.
   @pragma('vm:prefer-inline')
   void _packFloat(Float value) {
-    _wr
-      ..writeUint8(fFloat32)
-      ..writeFloat32(value.value);
+    _wr.writeTaggedFloat32(fFloat32, value.value);
   }
 
   /// Packs a double as a 64-bit float.
   @pragma('vm:prefer-inline')
   void _packDouble(double value) {
-    _wr
-      ..writeUint8(fFloat64)
-      ..writeFloat64(value);
+    _wr.writeTaggedFloat64(fFloat64, value);
   }
 
   /// Packs a [String] [value] using UTF-8 encoding.
   ///
-  /// Encodes the body in a single UTF-8 pass: it reserves the maximum string
-  /// header, writes the body once (so the string is never scanned twice — once
-  /// to size and once to write), then backpatches the smallest valid header and
-  /// shifts the body left over the unused reserve. Same Reserve & Backpatch
-  /// pattern as [packExt]; output is byte-identical to the two-pass form.
+  /// The header size depends on the UTF-8 length, which is only known once the
+  /// string is encoded. Instead of scanning it twice, assume one byte per
+  /// UTF-16 unit, which is exact for ASCII, and make room afterwards in the
+  /// rare case when the real length needs a larger header.
   ///
   /// Throws [MessagePackSizeException] if byte length exceeds [limitUint32].
-  @pragma('vm:prefer-inline')
+  @pragma('vm:never-inline')
   void _packString(String value) {
-    // Empty string short-circuits the reserve/shift: the trailing-block shift
-    // can't reclaim reserved space when the body is zero-length.
-    if (value.isEmpty) {
-      _wr.writeUint8(fFixStrPrefix);
-      return;
-    }
+    final guess = _stringHeaderSize(value.length);
+    final start = _wr.reserve(guess);
+    _wr.writeString(value);
 
-    const maxHeaderSize = 5; // str32: 1 marker + 4 length bytes
-
-    final startPos = _wr.reserve(maxHeaderSize);
-
-    _wr.writeString(value); // single UTF-8 pass
-
-    final length = _wr.bytesWritten - startPos - maxHeaderSize;
-
-    final (marker, headerSize) = switch (length) {
-      <= 31 => (fFixStrPrefix | length, 1),
-      <= limitUint8 => (fStr8, 2),
-      <= limitUint16 => (fStr16, 3),
-      <= limitUint32 => (fStr32, 5),
-      _ => throw const MessagePackSizeException(
+    final length = _wr.bytesWritten - start - guess;
+    if (length > limitUint32) {
+      throw const MessagePackSizeException(
         'String is too long to be serialized with MessagePack.',
         'Ensure string byte length does not exceed 4,294,967,295 bytes.',
-      ),
-    };
-
-    if (headerSize < maxHeaderSize) {
-      _wr.shiftBytes(
-        startPos + maxHeaderSize,
-        _wr.bytesWritten,
-        startPos + headerSize,
       );
     }
 
-    _wr.setUint8(startPos, marker);
+    final headerSize = _stringHeaderSize(length);
+    if (headerSize != guess) {
+      _wr.insertGap(start + guess, headerSize - guess);
+    }
 
     switch (headerSize) {
+      case 1:
+        _wr.setUint8(start, fFixStrPrefix | length);
       case 2:
-        _wr.setUint8(startPos + 1, length);
+        _wr
+          ..setUint8(start, fStr8)
+          ..setUint8(start + 1, length);
       case 3:
-        _wr.setUint16(startPos + 1, length);
-      case 5:
-        _wr.setUint32(startPos + 1, length);
-      // headerSize 1 → fixstr, marker already encodes the length
+        _wr
+          ..setUint8(start, fStr16)
+          ..setUint16(start + 1, length);
+      default:
+        _wr
+          ..setUint8(start, fStr32)
+          ..setUint32(start + 1, length);
     }
   }
+
+  /// Header size for a string of [length] UTF-8 bytes, marker included.
+  @pragma('vm:prefer-inline')
+  static int _stringHeaderSize(int length) => switch (length) {
+    <= 31 => 1,
+    <= limitUint8 => 2,
+    <= limitUint16 => 3,
+    _ => 5,
+  };
 
   /// Packs a binary [value].
   ///
   /// Throws [MessagePackSizeException] if length exceeds [limitUint32].
-  @pragma('vm:prefer-inline')
+  @pragma('vm:never-inline')
   void _packBinary(Uint8List value) {
     final length = value.length;
 
     switch (length) {
       case <= limitUint8:
-        _wr
-          ..writeUint8(fBin8)
-          ..writeUint8(length);
+        _wr.writeTaggedUint8(fBin8, length);
       case <= limitUint16:
-        _wr
-          ..writeUint8(fBin16)
-          ..writeUint16(length);
+        _wr.writeTaggedUint16(fBin16, length);
       case <= limitUint32:
-        _wr
-          ..writeUint8(fBin32)
-          ..writeUint32(length);
+        _wr.writeTaggedUint32(fBin32, length);
       default:
         throw const MessagePackSizeException(
           'Binary data is too long to be serialized with MessagePack.',
@@ -604,21 +594,17 @@ extension type Packer._(_PackerState _st) {
   /// Packs a [value] as a MessagePack array.
   ///
   /// Throws [MessagePackSizeException] if length exceeds [limitUint32].
-  @pragma('vm:prefer-inline')
+  @pragma('vm:never-inline')
   void _packArray(Iterable<dynamic> value) {
-    final length = value.length;
-
+    // The header needs the length up front, and asking a lazy iterable for it
+    // runs the whole iterable. Evaluate it once, so that callbacks do not run
+    // twice and the header always matches the elements.
+    final list = value is List ? value : value.toList(growable: false);
+    final length = list.length;
     packArrayLength(length);
 
-    // Optimize for List to avoid iterator overhead.
-    if (value is List) {
-      for (var i = 0; i < length; i++) {
-        pack(value[i]);
-      }
-    } else {
-      for (final item in value) {
-        pack(item);
-      }
+    for (var i = 0; i < length; i++) {
+      pack(list[i]);
     }
   }
 
@@ -626,14 +612,15 @@ extension type Packer._(_PackerState _st) {
   ///
   /// Throws [MessagePackSizeException] if number of entries exceeds
   /// [limitUint32].
-  @pragma('vm:prefer-inline')
+  @pragma('vm:never-inline')
   void _packMap(Map<dynamic, dynamic> value) {
     packMapLength(value.length);
 
-    for (final entry in value.entries) {
-      pack(entry.key);
-      pack(entry.value);
-    }
+    // Unlike iterating `entries`, this does not allocate a MapEntry per pair.
+    value.forEach((key, item) {
+      pack(key);
+      pack(item);
+    });
   }
 
   /// Packs a [DateTime] [value] using the standard MessagePack timestamp
@@ -641,7 +628,7 @@ extension type Packer._(_PackerState _st) {
   ///
   /// Automatically chooses between 32-bit, 64-bit, and 96-bit timestamp formats
   /// based on the value's range and precision.
-  @pragma('vm:prefer-inline')
+  @pragma('vm:never-inline')
   void _packTimestamp(DateTime value) {
     MessagePackTimestamp.encode(_wr, value);
   }
@@ -658,14 +645,15 @@ extension type Packer._(_PackerState _st) {
   /// Returns the serialized bytes and releases the internal buffer back to the
   /// pool.
   ///
-  /// * [copy]: If `true` (default), returns a copy of the bytes, allowing the
-  ///   internal buffer to be safely reused or returned to the pool. If `false`,
-  ///   returns a direct view of the buffer, which avoids allocation but is only
-  ///   valid until the buffer is modified or released.
+  /// * [copy]: If `true` (default), returns an exact-size copy and keeps the
+  ///   internal buffer for reuse. If `false`, hands the internal buffer over
+  ///   without copying and allocates a new one for the packer, so the result
+  ///   stays valid whatever happens next. That pays off for large messages;
+  ///   for small ones the default is faster.
   /// * [dispose]: If `true` (default), the internal buffer is returned to the
-  ///   pool, and this [Packer] instance is disposed and cannot be used again.
-  ///   Set to `false` to keep writing to the same packer
-  ///  (useful for streaming).
+  ///   pool and this [Packer] is disposed: packing more values or taking the
+  ///   bytes again throws a [StateError]. Set to `false` to keep writing to the
+  ///   same packer (useful for streaming).
   @pragma('vm:prefer-inline')
   Uint8List takeBytes({bool copy = true, bool dispose = true}) {
     try {
@@ -681,6 +669,7 @@ extension type Packer._(_PackerState _st) {
   /// Releases internal resources back to the pool without returning any data.
   ///
   /// Call this when you need to abandon the serializer (e.g., after an error).
+  /// Safe to call more than once, and after [takeBytes].
   @pragma('vm:prefer-inline')
   void dispose() {
     BinaryWriterPool.release(_wr);

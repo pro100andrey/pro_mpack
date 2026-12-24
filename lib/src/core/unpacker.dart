@@ -32,12 +32,11 @@ final _emptyBuffer = Uint8List(0);
 /// A high-performance MessagePack deserializer.
 ///
 /// [Unpacker] is implemented as an `extension type` over a [BinaryReader] from
-/// `pro_binary`, providing a zero-overhead wrapper for decoding MessagePack
-/// data.
+/// `pro_binary`.
 ///
 /// **Features:**
-/// - **Zero-Overhead**: No extra memory or object allocation for the wrapper.
-/// - **Efficient Decoding**: Stream-like parsing with minimal branching.
+/// - **Typed or dynamic**: `unpackX` methods for known shapes, [unpack] for
+///   everything else, [skip] to pass over a value without decoding it.
 /// - **Buffer Reuse**: Supports [rebind] to switch buffers without
 ///   re-allocating the reader or unpacker instances.
 ///
@@ -80,10 +79,15 @@ extension type Unpacker._(_UnpackerState _st) {
   bool get hasBytesAvailable => _rd.availableBytes > 0;
 
   /// Reads [length] bytes directly from the underlying buffer.
+  ///
+  /// Returns a view, not a copy; see [unpackBinary].
   @pragma('vm:prefer-inline')
   Uint8List readBytes(int length) => _rd.readBytes(length);
 
-  /// Returns the bytes remaining in the buffer from the current position.
+  /// Reads all bytes from the current position to the end of the buffer.
+  ///
+  /// Despite being a getter this **consumes** them: a second call returns an
+  /// empty list. Returns a view, not a copy; see [unpackBinary].
   @pragma('vm:prefer-inline')
   Uint8List get remainingBytes => _rd.readRemainingBytes();
 
@@ -91,53 +95,116 @@ extension type Unpacker._(_UnpackerState _st) {
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  int? unpackInt() => _readNullable(_unpackInt);
+  int? unpackInt() {
+    final header = _rd.readUint8();
+
+    return header == fNil ? null : _unpackInt(header);
+  }
 
   /// Unpacks the next value as a double (float 32 or float 64).
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  double? unpackDouble() => _readNullable(_unpackDouble);
+  double? unpackDouble() {
+    final header = _rd.readUint8();
+
+    return header == fNil ? null : _unpackDouble(header);
+  }
 
   /// Unpacks the next value as a boolean.
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  bool? unpackBool() => _readNullable(_unpackBool);
+  bool? unpackBool() {
+    final header = _rd.readUint8();
+
+    return header == fNil ? null : _unpackBool(header);
+  }
 
   /// Unpacks the next value as a [String].
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  String? unpackString() => _readNullable(_unpackString);
+  String? unpackString() {
+    final header = _rd.readUint8();
+
+    return header == fNil ? null : _unpackString(header);
+  }
 
   /// Unpacks the next value as binary data ([Uint8List]).
   ///
+  /// The result is a view of the source buffer: it changes if that buffer does,
+  /// and keeps the whole buffer in memory while it is alive. Use
+  /// `Uint8List.fromList` to detach it.
+  ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  Uint8List? unpackBinary() => _readNullable(_unpackBinary);
+  Uint8List? unpackBinary() {
+    final header = _rd.readUint8();
+
+    return header == fNil ? null : _unpackBinary(header);
+  }
 
   /// Unpacks the next value as an array ([List]).
   ///
-  /// Returns `null` if the value is a MessagePack nil byte.
-  @pragma('vm:prefer-inline')
-  List<dynamic>? unpackArray() => _readNullable(_unpackArray);
-
-  /// Unpacks the next value as an array of a specific type [T].
-  List<T> unpackArrayOf<T>() => unpackArray()!.cast<T>();
-
-  /// Unpacks the next value as a [Map].
+  /// The list has a fixed length (an empty one is unmodifiable); call
+  /// `toList()` to get a growable copy.
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  Map<dynamic, dynamic>? unpackMap() => _readNullable(_unpackMap);
+  List<dynamic>? unpackArray() {
+    final header = _rd.readUint8();
+
+    return header == fNil ? null : _unpackArray(header);
+  }
+
+  /// Unpacks the next value as an array of a specific type [T].
+  ///
+  /// The result is a real fixed-length `List<T>`. An element of the wrong type
+  /// throws a [TypeError] right away.
+  ///
+  /// Throws [MessagePackFormatException] if the next value is not an array,
+  /// including nil; for a nullable array use [unpackArray].
+  List<T> unpackArrayOf<T>() {
+    final length = unpackArrayLength();
+
+    // `generate` writes into the list it creates without re-checking the
+    // element type on every store, which a loop over `List<T>` cannot avoid.
+    return List<T>.generate(length, (_) => unpack() as T, growable: false);
+  }
+
+  /// Unpacks the next value as a [Map].
+  ///
+  /// If a key occurs more than once, the last value wins. An empty map is
+  /// unmodifiable.
+  ///
+  /// Returns `null` if the value is a MessagePack nil byte.
+  @pragma('vm:prefer-inline')
+  Map<dynamic, dynamic>? unpackMap() {
+    final header = _rd.readUint8();
+
+    return header == fNil ? null : _unpackMap(header);
+  }
 
   /// Unpacks the next value as a map with keys of type [K] and values of type
   /// [V].
   ///
-  /// Throws if the value is a MessagePack nil byte; for a nullable map use
-  /// [unpackMap] and cast yourself.
-  Map<K, V> unpackMapOf<K, V>() => unpackMap()!.cast<K, V>();
+  /// The result is a real, modifiable `Map<K, V>`. A key or value of the wrong
+  /// type throws a [TypeError] right away.
+  ///
+  /// Throws [MessagePackFormatException] if the next value is not a map,
+  /// including nil; for a nullable map use [unpackMap].
+  Map<K, V> unpackMapOf<K, V>() {
+    final length = unpackMapLength();
+    final map = <K, V>{};
+
+    for (var i = 0; i < length; i++) {
+      final key = unpack() as K;
+      map[key] = unpack() as V;
+    }
+
+    return map;
+  }
 
   /// Reads only the next array header and returns its element count.
   ///
@@ -165,13 +232,17 @@ extension type Unpacker._(_UnpackerState _st) {
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  DateTime? unpackTimestamp() => _readNullable(_unpackExt) as DateTime?;
+  DateTime? unpackTimestamp() => unpackExt<DateTime?>();
 
   /// Unpacks the next value as a custom extension type [T].
   ///
   /// Returns `null` if the value is a MessagePack nil byte.
   @pragma('vm:prefer-inline')
-  T unpackExt<T>() => _readNullable(_unpackExt) as T;
+  T unpackExt<T>() {
+    final header = _rd.readUint8();
+
+    return (header == fNil ? null : _unpackExt(header)) as T;
+  }
 
   /// Unpacks the next value as the expected type [T].
   ///
@@ -183,10 +254,16 @@ extension type Unpacker._(_UnpackerState _st) {
   ///
   /// This is the primary method for decoding any MessagePack-encoded value.
   ///
+  /// An extension type is passed to the `decodeExt` callback; without one its
+  /// payload is skipped and the result is `null`. A `uint 64` above 2^63 - 1
+  /// comes back negative on native and WebAssembly, and any integer outside
+  /// ±(2^53 - 1) throws [UnsupportedError] in JavaScript.
+  ///
   /// Throws [MessagePackFormatException] if the buffer is empty or contains
   /// invalid MessagePack data.
-  /// Throws [RangeError] if the buffer is exhausted prematurely mid-value.
-  @pragma('vm:prefer-inline')
+  /// Throws [RangeError] if the buffer is exhausted prematurely mid-value, and
+  /// [FormatException] if a string is not valid UTF-8.
+  @pragma('vm:never-inline')
   dynamic unpack() {
     if (!hasBytesAvailable) {
       throw const MessagePackFormatException('No more data to unpack');
@@ -194,60 +271,91 @@ extension type Unpacker._(_UnpackerState _st) {
 
     final header = _rd.readUint8();
 
-    return switch (header) {
-      fNil => null,
-      fFalse || fTrue => _unpackBool(header),
-      fFloat32 || fFloat64 => _unpackDouble(header),
+    // The formats that carry their value or length in the header itself: most
+    // of real data, and separable with a few comparisons.
+    if (header <= limitInt8) {
+      return header;
+    }
+    if (header >= fNegFixIntPrefix) {
+      return header - 256;
+    }
+    if (header >= fFixStrPrefix && header <= fFixStrEnd) {
+      return _rd.readString(header & fFixStrDataMask);
+    }
+    if (header < fFixArrayPrefix) {
+      return _readMap(header & fFixCountMask);
+    }
+    if (header <= fFixArrayEnd) {
+      return _readArray(header & fFixCountMask);
+    }
 
-      <= limitInt8 ||
-      >= fNegFixIntPrefix ||
-      fUint8 ||
-      fUint16 ||
-      fUint32 ||
-      fUint64 ||
-      fInt8 ||
-      fInt16 ||
-      fInt32 ||
-      fInt64 => _unpackInt(header),
-
-      (>= fFixStrPrefix && <= fFixStrEnd) ||
-      fStr8 ||
-      fStr16 ||
-      fStr32 => _unpackString(header),
-
-      (>= fFixArrayPrefix && <= fFixArrayEnd) ||
-      fArray16 ||
-      fArray32 => _unpackArray(header),
-
-      (>= fFixMapPrefix && <= fFixMapEnd) ||
-      fMap16 ||
-      fMap32 => _unpackMap(header),
-
-      fBin8 || fBin16 || fBin32 => _unpackBinary(header),
-
-      fFixExt1 ||
-      fFixExt2 ||
-      fFixExt4 ||
-      fFixExt8 ||
-      fFixExt16 ||
-      fExt8 ||
-      fExt16 ||
-      fExt32 => _unpackExt(header),
-
-      fNeverUsed => throw const MessagePackFormatException(
-        'Invalid format byte 0xc1 (never used)',
-      ),
-
-      _ => throw MessagePackFormatException(
-        'Unknown format byte: 0x${header.toRadixString(16).padLeft(2, '0')}',
-      ),
-    };
+    // What is left is 0xc0..0xdf. Plain constant cases let the compiler use a
+    // jump table; `a || b` patterns would turn into a chain of comparisons.
+    switch (header) {
+      case fNil:
+        return null;
+      case fFalse:
+        return false;
+      case fTrue:
+        return true;
+      case fBin8:
+      case fBin16:
+      case fBin32:
+        return _unpackBinary(header);
+      case fFloat32:
+        return _rd.readFloat32();
+      case fFloat64:
+        return _rd.readFloat64();
+      case fUint8:
+        return _rd.readUint8();
+      case fUint16:
+        return _rd.readUint16();
+      case fUint32:
+        return _rd.readUint32();
+      case fUint64:
+        return _rd.readUint64();
+      case fInt8:
+        return _rd.readInt8();
+      case fInt16:
+        return _rd.readInt16();
+      case fInt32:
+        return _rd.readInt32();
+      case fInt64:
+        return _rd.readInt64();
+      case fStr8:
+        return _rd.readString(_rd.readUint8());
+      case fStr16:
+        return _rd.readString(_rd.readUint16());
+      case fStr32:
+        return _rd.readString(_rd.readUint32());
+      case fArray16:
+        return _readArray(_rd.readUint16());
+      case fArray32:
+        return _readArray(_rd.readUint32());
+      case fMap16:
+        return _readMap(_rd.readUint16());
+      case fMap32:
+        return _readMap(_rd.readUint32());
+      case fFixExt1:
+      case fFixExt2:
+      case fFixExt4:
+      case fFixExt8:
+      case fFixExt16:
+      case fExt8:
+      case fExt16:
+      case fExt32:
+        return _unpackExt(header);
+      default:
+        throw const MessagePackFormatException(
+          'Invalid format byte 0xc1 (never used)',
+        );
+    }
   }
 
   /// Advances past exactly one complete value of any type (scalar, string,
   /// binary, array, map, ext, nil), leaving the reader positioned at the next
-  /// value. For an array or map it skips the header and all nested elements
-  /// recursively.
+  /// value. For an array or map it skips the header and all nested elements,
+  /// however deep they are.
   ///
   /// This is the buffered counterpart of [unpack] — it walks the same shared
   /// wire-format grammar but advances the offset instead of materializing a
@@ -256,65 +364,56 @@ extension type Unpacker._(_UnpackerState _st) {
   /// Throws [MessagePackFormatException] on a reserved (`0xc1`) or unknown
   /// header byte, and [RangeError] if the buffer is exhausted mid-value.
   void skip() {
-    final header = _rd.readUint8();
+    // Values still to be passed over. Nesting needs no stack: a container just
+    // adds its children to the count.
+    var pending = 1;
 
-    switch (mpShapes[header]) {
-      case MpShape.single:
-        break;
-      case MpShape.fixed:
-        _rd.skip(mpFixedSkip[header]);
-      case MpShape.fixExt:
-        _rd.skip(1 + mpFixedSkip[header]); // type byte + data
-      case MpShape.fixStr:
-        _rd.skip(header & fFixStrDataMask);
-      case MpShape.strBin8:
-        _rd.skip(_rd.readUint8());
-      case MpShape.strBin16:
-        _rd.skip(_rd.readUint16());
-      case MpShape.strBin32:
-        _rd.skip(_rd.readUint32());
-      case MpShape.fixArray:
-        _skipValues(header & fFixCountMask);
-      case MpShape.array16:
-        _skipValues(_rd.readUint16());
-      case MpShape.array32:
-        _skipValues(_rd.readUint32());
-      case MpShape.fixMap:
-        _skipValues((header & fFixCountMask) * 2);
-      case MpShape.map16:
-        _skipValues(_rd.readUint16() * 2);
-      case MpShape.map32:
-        _skipValues(_rd.readUint32() * 2);
-      case MpShape.ext8:
-        _rd.skip(_rd.readUint8() + 1); // data + type byte
-      case MpShape.ext16:
-        _rd.skip(_rd.readUint16() + 1);
-      case MpShape.ext32:
-        _rd.skip(_rd.readUint32() + 1);
-      case MpShape.neverUsed:
-        throw const MessagePackFormatException(
-          'Invalid format byte 0xc1 (never used)',
-        );
-      case MpShape.unknown:
-        throw MessagePackFormatException(
-          'Unknown format byte: 0x${header.toRadixString(16).padLeft(2, '0')}',
-        );
+    while (pending > 0) {
+      pending--;
+      final header = _rd.readUint8();
+
+      switch (mpShapes[header]) {
+        case MpShape.single:
+          break;
+        case MpShape.fixed:
+          _rd.skip(mpFixedSkip[header]);
+        case MpShape.fixExt:
+          _rd.skip(1 + mpFixedSkip[header]); // type byte + data
+        case MpShape.fixStr:
+          _rd.skip(header & fFixStrDataMask);
+        case MpShape.strBin8:
+          _rd.skip(_rd.readUint8());
+        case MpShape.strBin16:
+          _rd.skip(_rd.readUint16());
+        case MpShape.strBin32:
+          _rd.skip(_rd.readUint32());
+        case MpShape.fixArray:
+          pending += header & fFixCountMask;
+        case MpShape.array16:
+          pending += _rd.readUint16();
+        case MpShape.array32:
+          pending += _rd.readUint32();
+        case MpShape.fixMap:
+          pending += (header & fFixCountMask) * 2;
+        case MpShape.map16:
+          pending += _rd.readUint16() * 2;
+        case MpShape.map32:
+          pending += _rd.readUint32() * 2;
+        case MpShape.ext8:
+          _rd.skip(_rd.readUint8() + 1); // data + type byte
+        case MpShape.ext16:
+          _rd.skip(_rd.readUint16() + 1);
+        case MpShape.ext32:
+          _rd.skip(_rd.readUint32() + 1);
+        case MpShape.neverUsed:
+          throw const MessagePackFormatException(
+            'Invalid format byte 0xc1 (never used)',
+          );
+        case MpShape.unknown:
+          final hex = header.toRadixString(16).padLeft(2, '0');
+          throw MessagePackFormatException('Unknown format byte: 0x$hex');
+      }
     }
-  }
-
-  /// Skips [count] consecutive values (array elements or map keys+values).
-  void _skipValues(int count) {
-    for (var i = 0; i < count; i++) {
-      skip();
-    }
-  }
-
-  /// Internal: Reads the next header byte. If it is `nil`, returns `null`.
-  /// Otherwise, calls the [parser] with the header byte.
-  @pragma('vm:prefer-inline')
-  T? _readNullable<T>(T Function(int) parser) {
-    final header = _rd.readUint8();
-    return header == fNil ? null : parser(header);
   }
 
   /// Internal: Decodes an integer based on its header.
@@ -396,9 +495,11 @@ extension type Unpacker._(_UnpackerState _st) {
 
   /// Internal: Decodes an array based on its header.
   @pragma('vm:prefer-inline')
-  List<dynamic> _unpackArray(int header) {
-    final len = _arrayLength(header);
+  List<dynamic> _unpackArray(int header) => _readArray(_arrayLength(header));
 
+  /// Internal: Decodes [len] array elements.
+  @pragma('vm:never-inline')
+  List<dynamic> _readArray(int len) {
     if (len == 0) {
       return const [];
     }
@@ -413,9 +514,11 @@ extension type Unpacker._(_UnpackerState _st) {
 
   /// Internal: Decodes a map based on its header.
   @pragma('vm:prefer-inline')
-  Map<dynamic, dynamic> _unpackMap(int header) {
-    final len = _mapLength(header);
+  Map<dynamic, dynamic> _unpackMap(int header) => _readMap(_mapLength(header));
 
+  /// Internal: Decodes [len] map entries.
+  @pragma('vm:never-inline')
+  Map<dynamic, dynamic> _readMap(int len) {
     if (len == 0) {
       return const {};
     }
@@ -431,7 +534,7 @@ extension type Unpacker._(_UnpackerState _st) {
   }
 
   /// Internal: Decodes an extension payload of a given length.
-  @pragma('vm:prefer-inline')
+  @pragma('vm:never-inline')
   dynamic _unpackExt(int header) {
     final len = switch (header) {
       fFixExt1 => 1,

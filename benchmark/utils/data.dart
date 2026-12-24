@@ -2,13 +2,13 @@ import 'dart:typed_data';
 
 import 'models.dart';
 
-final object = {
+final Map<String, Object?> object = {
   'type': 'User',
   'id': 1,
   'name': 'John Doe',
   'age': 30,
   'nil': null,
-  'email': 'this.andrey@gmail.com',
+  'email': 'john.doe@example.com',
   'start': DateTime(100, 1, 1, 12, 23, 34, 567, 890),
   'end': DateTime(3000, 1, 1, 12, 23, 34, 567, 890),
   'data': Uint8List.fromList(List.generate(100, (index) => index)),

@@ -17,6 +17,7 @@ import 'dart:typed_data';
 
 import 'package:meta/meta.dart';
 
+import 'core/constants.dart';
 import 'core/exception.dart';
 import 'core/packer.dart';
 import 'core/unpacker.dart';
@@ -60,6 +61,10 @@ class ExtensionRegistry {
   /// Cached last lookup result to avoid rehashing identical types in a row.
   Type? _lastType;
   _Ext? _lastExt;
+
+  /// Runtime types in [_types] that were not registered themselves but resolved
+  /// through a polymorphic fallback. Any registration may change that result.
+  final Set<Type> _memoizedTypes = HashSet.identity();
 
   /// Fallback list for sealed-class types where runtimeType != registered Type
   /// (e.g. BigInt.parse returns _BigIntImpl, not BigInt).
@@ -120,8 +125,11 @@ class ExtensionRegistry {
       decoder: decoder,
     );
 
+    // Check before changing anything: a refused registration must not leave the
+    // type mapped to an id that belongs to another decoder.
+    _checkIdIsFree(extId);
     _putType(T, ext, polymorphic: polymorphic);
-    _putDecoder(extId, ext);
+    _decoders[_extIndex(extId)] = ext;
   }
 
   /// Registers a group of related types under a single [extId].
@@ -130,12 +138,7 @@ class ExtensionRegistry {
     required void Function(MessagePackGroup group) builder,
   }) {
     _checkExtId(extId);
-    if (!_allowOverwrite && _decoders[_extIndex(extId)] != null) {
-      throw MessagePackConfigurationException(
-        'Extension id $extId is already registered.',
-        'Use a different extId or enable allowOverwrite.',
-      );
-    }
+    _checkIdIsFree(extId);
 
     // Sub-decoder table filled by the group builder.
     final subs = HashMap<int, _Ext>();
@@ -220,6 +223,7 @@ class ExtensionRegistry {
       if (fallback.canHandle(value)) {
         // Cache for future O(1) lookups.
         _types[type] = fallback;
+        _memoizedTypes.add(type);
         _lastType = type;
         _lastExt = fallback;
 
@@ -234,19 +238,19 @@ class ExtensionRegistry {
     return false;
   }
 
-  /// Prepares the payload for a group extension.
-  ///
-  /// Uses a temporary buffer to write the subId and extension payload
-  /// seamlessly.
+  /// Writes [value] as an extension, prefixed with the subId if it belongs to a
+  /// group.
   @pragma('vm:prefer-inline')
   void _groupPayload(_Ext ext, dynamic value, Packer outPacker) {
-    outPacker.packExt(ext.id, (p) {
-      if (ext.subId != null) {
-        p.packInt(ext.subId);
-      }
+    final start = beginExt(outPacker);
 
-      ext.encode(value, p);
-    });
+    final subId = ext.subId;
+    if (subId != null) {
+      outPacker.packInt(subId);
+    }
+
+    ext.encode(value, outPacker);
+    endExt(outPacker, ext.id, start);
   }
 
   // Single-callback decoder for the Unpacker
@@ -270,6 +274,8 @@ class ExtensionRegistry {
   /// Internal type registration logic with duplicate handling and cache
   /// invalidation.
   void _putType(Type type, _Ext ext, {required bool polymorphic}) {
+    _forgetResolvedTypes();
+
     final oldExt = _types[type];
 
     if (oldExt != null) {
@@ -280,11 +286,7 @@ class ExtensionRegistry {
         );
       }
 
-      // Cleanup old registration and clear all caches to ensure consistency.
       _sealedFallback.remove(oldExt);
-      _unhandledTypes.clear();
-      _lastType = null;
-      _lastExt = null;
     }
 
     _types[type] = ext;
@@ -293,17 +295,25 @@ class ExtensionRegistry {
     }
   }
 
-  /// Internal decoder registration logic.
-  void _putDecoder(int extId, _Ext ext) {
-    final i = _extIndex(extId);
-    if (!_allowOverwrite && _decoders[i] != null) {
+  /// Drops everything learned from earlier encodes, successful or not. Only
+  /// explicit registrations survive.
+  void _forgetResolvedTypes() {
+    _memoizedTypes
+      ..forEach(_types.remove)
+      ..clear();
+    _unhandledTypes.clear();
+    _lastType = null;
+    _lastExt = null;
+  }
+
+  /// Throws if [extId] already has a decoder and overwriting is not allowed.
+  void _checkIdIsFree(int extId) {
+    if (!_allowOverwrite && _decoders[_extIndex(extId)] != null) {
       throw MessagePackConfigurationException(
         'Extension id $extId is already registered.',
-        'Use a different extId.',
+        'Use a different extId or enable allowOverwrite.',
       );
     }
-
-    _decoders[i] = ext;
   }
 
   /// Validates that the [extId] is within the legal MessagePack range.
@@ -312,6 +322,13 @@ class ExtensionRegistry {
       throw MessagePackConfigurationException(
         'Extension id $extId is out of range (-128..127).',
         'Use an id within the MessagePack ext type range.',
+      );
+    }
+
+    if (extId == extTypeTimestamp) {
+      throw const MessagePackConfigurationException(
+        'Extension id -1 is reserved for timestamps.',
+        'DateTime is supported out of the box; pick another id.',
       );
     }
   }
@@ -387,8 +404,8 @@ class MessagePackGroup {
   /// ```dart
   /// group.add<Circle>(
   ///   subId: 1,
-  ///   encoder: (c, ctx) => ctx.pack(c.radius),
-  ///   decoder: (d, ctx) => Circle(ctx.unpack<double>(d)),
+  ///   encoder: (circle, packer) => packer.packDouble(circle.radius),
+  ///   decoder: (unpacker, length) => Circle(unpacker.unpackDouble()!),
   /// );
   /// ```
   void add<T>({

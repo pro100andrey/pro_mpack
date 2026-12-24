@@ -18,24 +18,27 @@ MessagePack is an efficient binary serialization format that's smaller and faste
   - [Recipes \& Patterns](#recipes--patterns)
     - [1. Declarative Extensions (Recommended)](#1-declarative-extensions-recommended)
     - [2. Sub-registries (Extension Groups)](#2-sub-registries-extension-groups)
-    - [3. Zero-Allocation Streaming (Async Data)](#3-zero-allocation-streaming-async-data)
+    - [3. Streaming (Async Data)](#3-streaming-async-data)
     - [4. Big Data File Streaming (Batched Writes)](#4-big-data-file-streaming-batched-writes)
     - [5. Field-by-Field Codecs (Schema / Codegen)](#5-field-by-field-codecs-schema--codegen)
   - [Examples](#examples)
   - [API Overview](#api-overview)
+  - [Decoding Behaviour](#decoding-behaviour)
+  - [Web Support](#web-support)
   - [Error Handling](#error-handling)
+  - [Performance Tips](#performance-tips)
   - [License](#license)
 
 ## Key Features
 
-- **Extreme Performance:** Built on top of `pro_binary`. Uses `BinaryWriterPool` for zero-allocation high-frequency serialization, and encodes UTF-8 strings in a single pass.
-- **Zero-Allocation Streaming:** Includes `MessagePackStreamTransformer` which seamlessly reassembles heavily fragmented network/file chunks byte-by-byte without allocating temporary garbage objects.
+- **Fast:** Built on top of `pro_binary`. Reuses pooled output buffers between calls and encodes UTF-8 strings in a single pass.
+- **Streaming:** `MessagePackStreamTransformer` reassembles messages from chunks split at any byte. Each byte is scanned once, however fragmented the input is.
 - **Incremental (Field-by-Field) Codecs:** Low-level `packMapLength`/`packArrayLength`, `unpackMapLength`/`unpackArrayLength`, and `Unpacker.skip()` let schema-driven code generators encode and decode structs one field at a time with the typed packers — no intermediate `Map`/`List` is built, and unknown fields are skipped for forward compatibility.
 - **Seamless Extensions:** Powerful Declarative and Imperative API for custom types.
 - **Extension Groups:** Bypass the strict 256-ID limit of MessagePack by grouping related sub-types logically under a single Extension ID.
 - **Modern Dart 3:** Strict typing, `sealed` exception hierarchy with actionable suggestions, exhaustive pattern matching support.
 - **Float Control:** Wrap `double` values in `Float` to force 32-bit serialization and save memory payload.
-- **Cross-Platform:** 100% pure Dart. Works seamlessly across Native (AOT/JIT) and Web (WASM/JS).
+- **Cross-Platform:** 100% pure Dart, tested on the Dart VM, WebAssembly and JavaScript. See [Web Support](#web-support) for the limits of JavaScript numbers.
 
 ## Installation
 
@@ -43,7 +46,7 @@ Add `pro_mpack` to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  pro_mpack: any
+  pro_mpack: ^3.3.0
 ```
 
 Or add it using the command line:
@@ -145,7 +148,7 @@ mp.registerGroup(
         ..packArray(user.addresses), // Automatically encodes nested Address objects!
       decoder: (unpacker, length) => User(
         name: unpacker.unpackString()!,
-        // Type-safe, zero-allocation array decoding
+        // Decodes straight into a List<Address>
         addresses: unpacker.unpackArrayOf<Address>(),
       ),
     );
@@ -153,15 +156,15 @@ mp.registerGroup(
 );
 ```
 
-### 3. Zero-Allocation Streaming (Async Data)
+### 3. Streaming (Async Data)
 
-When reading from TCP sockets or chunks, data is often fragmented. The `streamDecoder` uses a transactional scanner to parse fragments byte-by-byte **without allocating temporary buffers**.
+When reading from TCP sockets or files, a message rarely matches a chunk. `streamDecoder` finds the message boundaries for you: a chunk may end anywhere, or contain many messages.
 
 ```dart
 // 1. We simulate a highly fragmented TCP socket stream
 final socket = StreamController<List<int>>();
 
-// 2. Attach the zero-allocation MessagePack stream decoder
+// 2. Attach the MessagePack stream decoder
 final messageStream = socket.stream.transform(mp.streamDecoder);
 
 // 3. Listen for fully decoded objects seamlessly
@@ -175,15 +178,19 @@ socket.add([0xA4]); // String 'name' header
 // ...
 ```
 
+`Socket` and `HttpRequest` are streams of `Uint8List`, so cast them first: `socket.cast<List<int>>().transform(mp.streamDecoder)`.
+
+If the source ends in the middle of a message, the stream reports a `MessagePackFormatException`. The size of a single message is not limited, so add your own limit when reading from untrusted peers.
+
 ### 4. Big Data File Streaming (Batched Writes)
 
-When generating huge files, re-using the underlying `BinaryWriterPool` via `Packer` batching provides massive I/O performance.
+When generating huge files, keep one `Packer` and flush it in batches: its buffer is reused, and the sink gets a few large writes instead of many small ones.
 
 ```dart
 // Writing Phase
 final packerStream = Packer(initialBufferSize: 65536);
 
-for (var i = 0; i < 500000; i++) {
+for (var i = 0; i < 1000000; i++) {
   packerStream.packArray([ timestamp, price, volume ]);
 
   // Batch writes to avoid ios.add I/O overhead (flush approx every 64k)
@@ -198,7 +205,7 @@ if (packerStream.bytesWritten > 0) ios.add(packerStream.takeBytes());
 // Reading Phase (Incremental, O(1) Memory)
 final tickStream = file.openRead().transform(mp.streamDecoder);
 await for (final tick in tickStream) {
-  // Process half a million records dynamically without memory spikes!
+  // Only the current record and chunk are held in memory.
 }
 ```
 
@@ -251,14 +258,40 @@ For complete and detailed API documentation, visit the [official pub.dev API ref
 | Component | Description |
 | --------- | ----------- |
 | **`MessagePack`** | The main codec instance. Maintains a fast `O(1)` cache of all registered extensions and serializers. |
-| **`Packer`** | The low-level zero-allocation encoder. Borrows memory from `BinaryWriterPool` to write data rapidly. Includes `packMapLength`/`packArrayLength` for framing collections, and `Packer.encode`/`encodeAll` helpers. |
+| **`Packer`** | The low-level encoder. Borrows its buffer from an internal pool and returns it on `takeBytes()` or `dispose()`; after that any further write throws a `StateError`. Includes `packMapLength`/`packArrayLength` for framing collections, and `Packer.encode`/`encodeAll` helpers. |
 | **`Unpacker`** | The low-level decoder. Reads primitive structures directly, frames collections with `unpackMapLength`/`unpackArrayLength`, decodes typed collections via `unpackArrayOf<T>`/`unpackMapOf<K, V>`, and drops unknown values with `skip()`. |
-| **`streamDecoder`** | A zero-allocation `StreamTransformer` that pieces together fragmented chunks of `MessagePack` data. |
+| **`streamDecoder`** | A `StreamTransformer` that pieces together fragmented chunks of `MessagePack` data. |
 | **`serialize`/`deserialize`** | Top-level global functions for one-off convenience parsing. `serializeAll`/`deserializeAll` (and `MessagePack.packAll`/`unpackAll`) handle multiple values per buffer. |
+
+## Decoding Behaviour
+
+What you get back is not always the exact type you put in:
+
+| Encoded | Decoded as |
+| ------- | ---------- |
+| `List`, `Set`, any `Iterable` | Fixed-length `List<dynamic>`; an empty one is unmodifiable. Lazy iterables are evaluated once. |
+| `Map` | `Map<dynamic, dynamic>`; an empty one is unmodifiable. If a key repeats, the last value wins. |
+| `Uint8List`, `ByteData` | `Uint8List` **view** of the input. It changes with the input and keeps it in memory; use `Uint8List.fromList` to detach it. |
+| `DateTime` | UTC `DateTime` with microsecond precision. |
+| `Float` | `double` |
+| `uint 64` above 2^63 - 1 (from other languages) | A negative `int`, because Dart has no unsigned 64-bit type. |
+| Unknown extension | `null` with `deserialize`, a `MessagePackConfigurationException` with `MessagePack`. |
+
+`unpackArrayOf<T>()` and `unpackMapOf<K, V>()` build a real `List<T>` or `Map<K, V>`; an element of the wrong type throws a `TypeError` while decoding.
+
+## Web Support
+
+WebAssembly behaves like native. When compiled to JavaScript, `int` and `double` are the same type, so:
+
+- Integers are exact within ±(2^53 - 1). Decoding a larger one throws an `UnsupportedError` instead of rounding it.
+- `pack(1.0)` is encoded as the integer `1`, because the two cannot be told apart. If the receiver expects a float, use `packDouble(1.0)`.
 
 ## Error Handling
 
-`pro_mpack` uses a modern `sealed` exception hierarchy (Dart 3+), providing granular control over error handling and actionable suggestions to fix issues.
+`pro_mpack` reports its own errors through a `sealed` exception hierarchy with actionable suggestions. Corrupted input can also surface as two core Dart types, so catch these as well when the bytes come from outside:
+
+- `RangeError`: the data ends in the middle of a value;
+- `FormatException`: a string is not valid UTF-8, or a stream contains an invalid format byte.
 
 ```dart
 try {
@@ -277,7 +310,36 @@ try {
   }
   
   if (e.suggestion != null) print('💡 Suggestion: ${e.suggestion}');
+} on RangeError {
+  print('Binary data is truncated');
+} on FormatException catch (e) {
+  print('Binary data is invalid: ${e.message}');
 }
+```
+
+Nesting depth is not limited: extremely deep input ends in a `StackOverflowError`. Keep that in mind for untrusted data.
+
+## Performance Tips
+
+- **Many small messages:** keep one `Packer` and call `takeBytes(dispose: false)` after each. For tiny values this is about 3× faster than `serialize`. Likewise, keep one `Unpacker` and switch buffers with `rebind`.
+- **Map keys:** in our tests, objects keyed by `int` decode about 3× faster than the same objects keyed by strings, and take less space. See [Field-by-Field Codecs](#5-field-by-field-codecs-schema--codegen).
+- **Numeric arrays:** a `Float64List` is packed as an ordinary array, one value at a time. As a binary blob it encodes about 3.5× faster. The bytes keep the byte order of the machine, so use it only if both sides agree on it:
+
+  ```dart
+  final bytes = serialize(Uint8List.sublistView(samples));
+  // Copying aligns the data, which Float64List requires.
+  final decoded = Float64List.sublistView(
+    Uint8List.fromList(deserialize(bytes) as Uint8List),
+  );
+  ```
+
+- **`takeBytes(copy: false)`** avoids a copy but has to allocate a new buffer. Use it for large messages only.
+
+Measure on your own data. The benchmarks in this repository run with:
+
+```bash
+dart run benchmark_harness:bench --flavor aot --target benchmark/serializer_benchmark.dart
+dart run benchmark_harness:bench --flavor aot --target benchmark/deserializer_benchmark.dart
 ```
 
 ## License

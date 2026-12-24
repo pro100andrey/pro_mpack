@@ -26,15 +26,14 @@ A focused example on the low-level field-by-field primitives added in 3.1 — th
 
 * **Field-by-Field Encoding**: Framing a struct as `{ fieldId: value }` with `packMapLength`/`packArrayLength` and the typed packers — no intermediate `Map`/`List` is allocated.
 * **Forward Compatibility**: An old reader decoding a newer payload, dropping unknown fields with `Unpacker.skip()`.
-* **Typed Decoding**: Reading a map directly into `Map<K, V>` via `unpackMapOf<K, V>()`.
+* **Typed Decoding**: Reading a map straight into a `Map<K, V>` via `unpackMapOf<K, V>()`.
 
 ## 4. [Advanced Network Streaming](network_streaming/)
 
 A multi-file architectural example simulating a real-world IoT/Telemetry protocol:
 
 * **Custom Models**: Encoding/decoding complex nested structures (`TelemetryPacket`, `SensorData`) using custom MessagePack extensions.
-* **Fragmentation Resilience**: Proving that the `streamDecoder` can reconstruct nested packets from tiny network chunks (e.g. 5 bytes at a time) without extra allocations.
-* **Zero-Allocation**: Uses `streamDecoder` to avoid GC overhead for incomplete packets.
+* **Fragmentation Resilience**: Proving that the `streamDecoder` can reconstruct nested packets from tiny network chunks (e.g. 5 bytes at a time).
 
 ## 5. [File Streaming (Big Data)](file_streaming/)
 
@@ -42,7 +41,7 @@ A high-performance example demonstrating how to process large binary files:
 
 * **Real-world File Structure**: Demonstrates how to write and parse files with custom headers (Magic Bytes, Version) and MessagePack metadata blocks.
 * **Incremental Processing**: Using `File.openRead()` and `streamDecoder` to process data without loading the entire file into RAM.
-* **Market Data Simulation**: Packing and parsing 500,000 trade records (Market Ticks) on-the-fly using `Packer` batching (`takeBytes(dispose: false)`).
+* **Market Data Simulation**: Packing and parsing 1,000,000 trade records (Market Ticks) on-the-fly using `Packer` batching (`takeBytes(dispose: false)`).
 * **Memory Efficiency**: Maintaining a constant memory footprint regardless of file size.
 
 ---
